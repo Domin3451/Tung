@@ -63,6 +63,9 @@ pub enum Band {
     /// scale). The row is three pixels higher than the bar. Its spans are
     /// not drawn.
     Meter { parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8 },
+    /// The menu's pages, each name and whether it is the one shown. Its
+    /// spans are not drawn.
+    Tabs(Vec<(String, bool)>),
 }
 
 /// Text at a column of the panel's grid.
@@ -234,7 +237,7 @@ fn row_height(band: &Band, look: &Look) -> u32 {
         Band::Rule => RULE_H,
         Band::Bars(_) | Band::Head => 2 * look.row,
         Band::Meter { thick, .. } => u32::from(*thick) + 3,
-        Band::Plain | Band::Selected => look.row,
+        Band::Plain | Band::Selected | Band::Tabs(_) => look.row,
     }
 }
 
@@ -298,7 +301,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
     let mut y = top(panel, &look);
     // Text, drawn once the bands are down: column, top before scaling, the
     // glyphs' size (1, or 2 for a head row's first span), text, colour.
-    let mut texts: Vec<(u32, u32, u32, &str, [u8; 3])> = Vec::new();
+    let mut texts: Vec<(u32, u32, u32, String, [u8; 3])> = Vec::new();
     for row in &panel.rows {
         let rh = row_height(&row.band, &look);
         let (y0, y1) = (px(y), px(y + rh));
@@ -344,6 +347,19 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 y += rh;
                 continue;
             }
+            Band::Tabs(tabs) => {
+                let first = y + rh.saturating_sub(GLYPH_H) / 2;
+                let mut col = 1u32;
+                for (name, active) in tabs {
+                    let text = if *active { format!("[{name}]") } else { format!(" {name} ") };
+                    let colour = tone(if *active { Tone::Value } else { Tone::Dim });
+                    let cols = larp_core::i18n::display_width(&text) as u32;
+                    texts.push((col, first, 1, text, colour));
+                    col += cols + 1;
+                }
+                y += rh;
+                continue;
+            }
             Band::Plain | Band::Head => {}
         }
         // Glyphs sit in the middle of their row. In a head row the first
@@ -357,14 +373,14 @@ fn raster(panel: &Panel, look: Look) -> Picture {
                 (true, _) => (1, first + 14),
                 (false, _) => (1, first),
             };
-            texts.push((u32::from(span.column), at, big, span.text.as_str(), tone(span.tone)));
+            texts.push((u32::from(span.column), at, big, span.text.clone(), tone(span.tone)));
         }
         y += rh;
     }
     let is_zh_tw = larp_core::i18n::language() == "zh-TW";
     for (column, top, big, text, colour) in texts {
         let mut col = column;
-        for c in text.chars() {
+        for c in text.as_str().chars() {
             let cw = larp_core::i18n::char_width(c) as u32 * big;
             if col + cw > u32::from(panel.columns) {
                 break;

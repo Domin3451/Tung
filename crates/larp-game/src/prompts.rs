@@ -229,8 +229,52 @@ pub fn use_bound_keys(keys: Vec<(PadControl, Vec<u8>)>) -> bool {
     BOUND_KEYS.set(keys).is_ok()
 }
 
+/// The keys bound in each situation the keys change with (on foot, at a vehicle's wheel,
+/// in its menus, ...: the caller's numbering), and which of them the player is in now.
+struct Situations {
+    keys: Vec<Vec<(PadControl, Vec<u8>)>>,
+    now: fn() -> usize,
+}
+
+static SITUATIONS: OnceLock<Situations> = OnceLock::new();
+
+/// Has the prompts show, in each situation, the keys bound there: the icon movie is drawn
+/// once for each of `keys`, and a movie that loads it is given the drawing of the
+/// situation `now` names at that moment. A situation's table that is missing falls back
+/// to the first. Called before the hook is placed; `false` when given already.
+pub fn use_situation_keys(keys: Vec<Vec<(PadControl, Vec<u8>)>>, now: fn() -> usize) -> bool {
+    !keys.is_empty() && SITUATIONS.set(Situations { keys, now }).is_ok()
+}
+
+/// How many drawings of the icon movie are kept: one per situation, or one.
+pub(crate) fn situations() -> usize {
+    SITUATIONS.get().map_or(1, |s| s.keys.len())
+}
+
+/// The situation the player is in now (0 without situations).
+pub(crate) fn situation_now() -> usize {
+    SITUATIONS.get().map_or(0, |s| (s.now)().min(s.keys.len() - 1))
+}
+
+std::thread_local! {
+    /// The situation whose keys the movie is being drawn with on this thread.
+    static DRAWING: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `draw` with the prompts naming the keys of `situation`.
+pub(crate) fn drawing_for<R>(situation: usize, draw: impl FnOnce() -> R) -> R {
+    let before = DRAWING.with(|d| d.replace(situation));
+    let drawn = draw();
+    DRAWING.with(|d| d.set(before));
+    drawn
+}
+
 fn input_labels(controls: &[PadControl]) -> Option<Vec<&'static str>> {
-    labels_for(BOUND_KEYS.get().map(Vec::as_slice), controls)
+    let bound = match SITUATIONS.get() {
+        Some(s) => s.keys.get(DRAWING.with(std::cell::Cell::get)).or(s.keys.first()).map(Vec::as_slice),
+        None => BOUND_KEYS.get().map(Vec::as_slice),
+    };
+    labels_for(bound, controls)
 }
 
 /// [`input_labels`] with the bound keys given: with them, a control shows

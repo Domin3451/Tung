@@ -15,6 +15,7 @@ mod mods;
 #[cfg(windows)]
 mod nvprofile;
 mod pieces;
+mod seat;
 mod run;
 mod shader;
 mod subrender;

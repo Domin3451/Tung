@@ -143,6 +143,15 @@ pub fn run(
                 larp_game::prompts::Style::PlayStation => "PlayStation symbols",
                 larp_game::prompts::Style::KeyCaps => "Keyboard key caps",
             };
+            if matches!(style, larp_game::prompts::Style::KeyCaps) {
+                // The player's own keys (controls.ini), not the stand-in pad's: one table for
+                // each seat (on foot, at the wheel, on a bicycle, at an aircraft's controls, in
+                // the menus), the prompts drawn for each and given by where the player is.
+                use larp_hle::modules::gameinput::mouse;
+                let tables: Vec<_> = mouse::SEATS.iter().map(|&seat| mouse::bound_keys_for(seat)).collect();
+                println!("prompts        key caps from controls.ini ({} seats)", tables.len());
+                larp_game::prompts::use_situation_keys(tables, mouse::seat_index);
+            }
             if let Some(b) = build {
                 match unsafe { larp_game::prompts::hook::install(&image, b.key_prompts, style) } {
                     Ok(()) => println!("prompts        {label}: hook placed"),
@@ -193,6 +202,7 @@ pub fn run(
     crate::hooks::settings(&hash, image.base());
     crate::hooks::rain_height_range(&hash, image.base());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;
+    crate::seat::install(image.base());
     #[cfg(feature = "diagnostics")]
     crate::hooks::mip_counts(&hash, image.base());
     #[cfg(feature = "diagnostics")]

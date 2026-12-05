@@ -116,15 +116,19 @@ fn warn_once(warning: Warning) {
 /// A movie the store handed over and our redrawn copy of it.
 struct Drawn {
     original: Box<[u8]>,
-    redrawn: &'static [u8],
+    /// One drawing for each situation the keys change with (`super::situations`).
+    redrawn: Drawings,
 }
+
+/// The drawings of one icon movie, one per situation.
+type Drawings = &'static [&'static [u8]];
 
 /// Where the store keeps a movie we have a redrawn copy of.
 struct Stored {
     tag: String,
     address: usize,
     len: usize,
-    redrawn: &'static [u8],
+    redrawn: Drawings,
 }
 
 /// The redrawn movies, one per distinct original; icon movies that could
@@ -308,7 +312,7 @@ unsafe fn copy_of(memory: &InMemory) -> Option<Box<[u8]>> {
 /// The redrawn copy of `original`, drawn once for each distinct original.
 /// `None` when it is not the icon movie or cannot be drawn; an icon movie
 /// that cannot be drawn is remembered, and not tried again.
-fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
+fn redrawn(original: Box<[u8]>) -> Option<Drawings> {
     let drawn_before = |kept: &Kept| {
         kept.drawn
             .iter()
@@ -332,23 +336,34 @@ fn redrawn(original: Box<[u8]>) -> Option<&'static [u8]> {
     let fonts = OnceCell::new();
     let glyph = |character| fonts.get_or_init(Fonts::open).glyph(character);
     let style = STYLE.get().copied().unwrap_or(Style::KeyCaps);
-    let warning = match style.redraw(&original, &glyph) {
-        Ok(drawn) => {
-            let drawn = drawn.into_boxed_slice();
+    // Key caps: one drawing for each situation's keys; a PlayStation pad's symbols do not
+    // change with them.
+    let count = if style == Style::KeyCaps { super::situations() } else { 1 };
+    let drawings: Result<Vec<Vec<u8>>, Refusal> =
+        (0..count).map(|situation| super::drawing_for(situation, || style.redraw(&original, &glyph))).collect();
+    let warning = match drawings {
+        Ok(drawings) => {
             let mut kept = kept();
             if let Some(redrawn) = drawn_before(&kept) {
                 return Some(redrawn);
             }
-            let redrawn: &'static [u8] = Box::leak(drawn);
+            let mut leaked: Vec<&'static [u8]> = Vec::with_capacity(drawings.len());
+            for drawn in drawings {
+                // A situation drawn as an earlier one shares its drawing.
+                let same = leaked.iter().copied().find(|d| **d == *drawn);
+                leaked.push(same.unwrap_or_else(|| Box::leak(drawn.into_boxed_slice())));
+            }
+            let redrawn: Drawings = Box::leak(leaked.into_boxed_slice());
             kept.drawn.push(Drawn { original, redrawn });
             drop(kept);
             match style {
                 Style::KeyCaps => tracing::info!(
-                    bytes = redrawn.len(),
-                    "prompts: key caps drawn into the icon movie"
+                    bytes = redrawn[0].len(),
+                    situations = redrawn.len(),
+                    "prompts: key caps drawn into the icon movie, one drawing per situation"
                 ),
                 Style::PlayStation => tracing::info!(
-                    bytes = redrawn.len(),
+                    bytes = redrawn[0].len(),
                     "prompts: PlayStation symbols drawn into the icon movie"
                 ),
             }
@@ -392,22 +407,30 @@ unsafe fn keep(memory: &InMemory) {
     });
 }
 
-/// The redrawn copy of the movie the store keeps at `memory`.
-fn served(memory: &InMemory) -> Option<&'static [u8]> {
+/// The redrawn copy of the movie the store keeps at `memory`, as drawn for the situation
+/// the player is in now.
+fn served(memory: &InMemory) -> Option<(&'static [u8], usize)> {
+    let situation = super::situation_now();
     kept()
         .stored
         .iter()
         .find(|stored| {
             stored.tag == memory.tag && stored.address == memory.address && stored.len == memory.len
         })
-        .map(|stored| stored.redrawn)
+        .map(|stored| (stored.redrawn[situation.min(stored.redrawn.len() - 1)], situation))
+}
+
+/// Each load of the icon movie and the seat's drawing it was given (a debug trace).
+fn note_load(situation: usize) {
+    tracing::debug!(situation, "prompts: icon movie given for the seat");
 }
 
 /// Answers a movie that loads the icon movie by name with our copy.
 fn serve(title: &Title, out: *mut UiString, name: UiString, memory: &InMemory) {
-    let Some(movie) = served(memory) else {
+    let Some((movie, situation)) = served(memory) else {
         return;
     };
+    note_load(situation);
     // SAFETY: the name in the caller's record, owned by the caller.
     let Some(text) =
         unsafe { UiText::read(name) }.and_then(|name| address_text(movie, name.as_str()))
