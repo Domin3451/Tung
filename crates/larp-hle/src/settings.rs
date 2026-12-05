@@ -18,6 +18,7 @@
 //! boundary before it makes the renderer's resources again
 //! (`larp_game::settings::When::Reset`).
 
+mod controls;
 mod file;
 mod menu;
 

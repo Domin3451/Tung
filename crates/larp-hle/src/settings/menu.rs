@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
+use super::controls::{self, Controls, Poll};
 use super::{Pick, QUEUED, State, file, save, state};
 
 /// The menu's actions, as bits of what is held.
@@ -28,7 +29,7 @@ const DIRECTIONS: u32 = UP | DOWN | LEFT | RIGHT;
 const REPEAT_AFTER: Duration = Duration::from_millis(350);
 const REPEAT_EVERY: Duration = Duration::from_millis(90);
 
-const COLUMNS: u16 = 76;
+const COLUMNS: u16 = 88;
 /// Options shown at once; the list scrolls past them.
 const VISIBLE: usize = 14;
 const LABEL_AT: u16 = 2;
@@ -44,8 +45,10 @@ pub(super) struct Menu {
     open: bool,
     page: usize,
     /// Per page: the option the cursor is on and the first one shown.
-    cursor: [usize; 2],
-    top: [usize; 2],
+    cursor: [usize; TABS],
+    top: [usize; TABS],
+    /// The Controls page's own state.
+    controls: Controls,
     /// While a value is being chosen: its index in the option's picks
     /// (0 the default).
     edit: Option<usize>,
@@ -60,6 +63,9 @@ pub(super) struct Menu {
 }
 
 const PAGES: [Page; 2] = [Page::Picture, Page::Untested];
+/// The pages' tabs: the settings' pages, then Controls.
+const TABS: usize = 3;
+const CONTROLS: usize = 2;
 
 /// The options of page `page`, by index into the state's.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
@@ -104,6 +110,18 @@ pub fn input(held: u32, anything: bool) -> bool {
         s.menu.swallow = false;
         return false;
     }
+    if s.menu.page == CONTROLS {
+        match controls::poll(&mut s.menu.controls, s.menu.cursor[CONTROLS], pressed & BACK != 0) {
+            Poll::Pass => {}
+            Poll::Hold => return true,
+            Poll::Show(note) => {
+                s.menu.note = note;
+                s.menu.repeat = None;
+                show(s);
+                return true;
+            }
+        }
+    }
     let now = Instant::now();
     let mut act = pressed;
     match s.menu.repeat {
@@ -129,6 +147,7 @@ pub fn input(held: u32, anything: bool) -> bool {
 
 fn close(s: &mut State) {
     s.menu.open = false;
+    s.menu.controls.capture = None;
     s.menu.edit = None;
     s.menu.repeat = None;
     s.menu.note = None;
@@ -136,8 +155,42 @@ fn close(s: &mut State) {
     overlay::hide();
 }
 
+/// The menu's actions on the Controls page.
+fn act_on_controls(s: &mut State, act: u32) {
+    let lines = controls::lines();
+    let at = s.menu.cursor[CONTROLS].min(lines - 1);
+    s.menu.note = None;
+    if act & UP != 0 {
+        s.menu.cursor[CONTROLS] = (at + lines - 1) % lines;
+    } else if act & DOWN != 0 {
+        s.menu.cursor[CONTROLS] = (at + 1) % lines;
+    } else if act & (LEFT | PREV_PAGE) != 0 {
+        s.menu.page = (CONTROLS + TABS - 1) % TABS;
+    } else if act & (RIGHT | NEXT_PAGE) != 0 {
+        s.menu.page = (CONTROLS + 1) % TABS;
+    } else if act & CONFIRM != 0 {
+        s.menu.note = controls::confirm(&mut s.menu.controls, at);
+    } else if act & BACK != 0 {
+        close(s);
+        return;
+    }
+    // The cursor's action stays in view in the list (its first lines are the page's own).
+    let shown = VISIBLE - controls::FIRST_ACTION;
+    let action = s.menu.cursor[CONTROLS].saturating_sub(controls::FIRST_ACTION);
+    let top = &mut s.menu.top[CONTROLS];
+    if action < *top {
+        *top = action;
+    } else if action >= *top + shown {
+        *top = action + 1 - shown;
+    }
+}
+
 fn act_on(s: &mut State, act: u32) {
     let page = s.menu.page;
+    if page == CONTROLS {
+        act_on_controls(s, act);
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let Some(&o) = list.get(at) else { return };
@@ -161,9 +214,11 @@ fn act_on(s: &mut State, act: u32) {
     } else if act & DOWN != 0 {
         s.menu.cursor[page] = (at + 1) % list.len();
     } else if act & (LEFT | PREV_PAGE) != 0 {
-        s.menu.page = (page + PAGES.len() - 1) % PAGES.len();
+        s.menu.page = (page + TABS - 1) % TABS;
+        return;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
-        s.menu.page = (page + 1) % PAGES.len();
+        s.menu.page = (page + 1) % TABS;
+        return;
     } else if act & CONFIRM != 0 {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -309,34 +364,35 @@ fn setting_about(def: &larp_game::settings::Setting) -> &str {
 }
 
 /// The panel for the menu as it stands, shown from the next present.
+/// The title and the tabs, the first rows of every page.
+fn head(page: usize) -> Vec<Row> {
+    let names = [
+        larp_core::i18n::text("menu.page.picture").to_owned(),
+        larp_core::i18n::text("menu.page.untested").to_owned(),
+        larp_core::i18n::lookup("menu.page.controls").unwrap_or("Controls").to_owned(),
+    ];
+    vec![
+        row(Band::Title, vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)]),
+        row(Band::Tabs(names.into_iter().enumerate().map(|(i, n)| (n, i == page)).collect()), Vec::new()),
+    ]
+}
+
 fn show(s: &State) {
     let page = s.menu.page;
+    if page == CONTROLS {
+        let c = &s.menu.controls;
+        let mut rows = head(page);
+        let cursor = s.menu.cursor[CONTROLS].min(controls::lines() - 1);
+        rows.extend(controls::rows(c, cursor, s.menu.top[CONTROLS], VISIBLE, s.menu.note.as_deref()));
+        rows.push(rule());
+        rows.push(row(Band::Plain, vec![span(1, controls::hints(c), Tone::Dim)]));
+        overlay::show(Panel { columns: COLUMNS, rows });
+        return;
+    }
     let list = on_page(s, page);
     let at = s.menu.cursor[page].min(list.len().saturating_sub(1));
     let top = s.menu.top[page];
-    let mut rows = Vec::new();
-    let mut title = vec![span(1, larp_core::i18n::text("menu.title"), Tone::Heading)];
-    let page_names = [
-        larp_core::i18n::text("menu.page.picture"),
-        larp_core::i18n::text("menu.page.untested"),
-    ];
-    let tabs_width: u16 = page_names
-        .iter()
-        .map(|name| larp_core::i18n::display_width(name) as u16 + 4)
-        .sum();
-    let mut column = (COLUMNS - 2).saturating_sub(tabs_width);
-    for (i, name) in page_names.iter().enumerate() {
-        let tone = if i == page { Tone::Value } else { Tone::Dim };
-        let text = if i == page {
-            format!("[{name}]")
-        } else {
-            format!(" {name} ")
-        };
-        let width = larp_core::i18n::display_width(&text) as u16 + 2;
-        title.push(span(column, text, tone));
-        column += width;
-    }
-    rows.push(row(Band::Title, title));
+    let mut rows = head(page);
     let about_page = match PAGES[page] {
         Page::Picture => larp_core::i18n::text("menu.page_about.picture"),
         Page::Untested => larp_core::i18n::text("menu.page_about.untested"),
