@@ -2858,10 +2858,25 @@ impl Shadow {
     fn copy(&self, from: usize, to: usize) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
-        #[cfg(feature = "diagnostics")]
-        if from < to {
-            crate::regions::read(from, to);
+        if from >= to {
+            return 0;
         }
+        if !self.owned && crate::regions::touches_taken(from, to - from) {
+            let taken = crate::regions::taken_in(from, to);
+            let mut copied = 0;
+            for (lo, hi) in outside(from, to, taken) {
+                #[cfg(feature = "diagnostics")]
+                crate::regions::read(lo, hi);
+                // SAFETY: inside the mapping (`lo` and `hi` are within `[from, to)` <= `[start, end)`).
+                let at = unsafe { self.data.add(lo - start) };
+                crate::host::copy_mapped(at, lo as *const u8, hi - lo, false);
+                self.card_changed(lo - start, hi - start);
+                copied += hi - lo;
+            }
+            return copied;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read(from, to);
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
         crate::host::copy_mapped(at, from as *const u8, to - from, false);
@@ -4564,7 +4579,13 @@ static LOOSE: Mutex<BTreeMap<(u64, u64), Arc<Shadow>>> = Mutex::new(BTreeMap::ne
 #[track_caller]
 fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = window_of(address, end, WINDOW);
+    let (mut start, mut len) = window_of(address, end, WINDOW);
+    if crate::regions::touches_taken(start as usize, len as usize) {
+        if let Some((cs, cl)) = crate::regions::clamp_outside_taken(address as usize, end as usize, start as usize, len as usize) {
+            start = cs as u64;
+            len = cl as u64;
+        }
+    }
     // A window that would begin in the first 64 KiB, for an ask above it
     // ([`NULL_PAGE`]): none either. One run refused every ask below
     // 0x10000 and still had the window at 0 (1.3 refreshes a frame, 5.6 MB,

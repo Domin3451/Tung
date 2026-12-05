@@ -406,6 +406,58 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
+/// Taken-buffer sub-ranges intersecting `[from, to)`, clipped to `[from, to)`, sorted ascending.
+pub(crate) fn taken_in(from: usize, to: usize) -> Vec<(usize, usize)> {
+    if !ANY_TAKEN.load(Relaxed) || from >= to {
+        return Vec::new();
+    }
+    let owned = owned_map();
+    let mut out: Vec<(usize, usize)> = meeting(&owned, from, to)
+        .filter(|r| r.2 == Owner::Taken)
+        .map(|(s, e, _)| (s.max(from), e.min(to)))
+        .collect();
+    out.reverse();
+    out
+}
+
+/// Clamps candidate loose window `[start, start + len)` to the maximal gap
+/// inside it containing `[address, end)` that overlaps no `Owner::Taken` range.
+/// Returns `None` if `[address, end)` itself touches a taken buffer.
+pub(crate) fn clamp_outside_taken(address: usize, end: usize, start: usize, len: usize) -> Option<(usize, usize)> {
+    if !ANY_TAKEN.load(Relaxed) || address >= end {
+        return None;
+    }
+    let win_end = start.saturating_add(len);
+    let owned = owned_map();
+    if meeting(&owned, address, end).any(|r| r.2 == Owner::Taken) {
+        return None;
+    }
+    let mut gap_lo = start;
+    for (_, &(e, o)) in owned.range(..address) {
+        if o == Owner::Taken && e > gap_lo && e <= address {
+            gap_lo = e;
+        }
+    }
+    let mut gap_hi = win_end;
+    for (&s, &(_, o)) in owned.range(end..win_end) {
+        if o == Owner::Taken {
+            gap_hi = s;
+            break;
+        }
+    }
+    if gap_lo > address || gap_hi < end {
+        return None;
+    }
+    for align in [64usize << 10, 4usize << 10] {
+        let a_lo = (gap_lo + align - 1) & !(align - 1);
+        let a_hi = gap_hi & !(align - 1);
+        if a_lo <= address && a_hi >= end && a_hi > a_lo {
+            return Some((a_lo, a_hi - a_lo));
+        }
+    }
+    Some((gap_lo, gap_hi - gap_lo))
+}
+
 /// The starts of the taken buffers sharing a byte with `[at, at + len)`.
 pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
     if !ANY_TAKEN.load(Relaxed) {
