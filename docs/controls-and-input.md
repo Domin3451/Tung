@@ -20,23 +20,25 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Camera Look / Aim** | **Mouse Movement** *(or `I` `J` `K` `L`)* | Right Stick |
 | **Shoot / Accelerate (Gas)** | **Left Mouse Button** *(or `X`)* | Right Trigger (`RT`) |
 | **Aim / Brake / Reverse** | **Right Mouse Button** *(or `Z`)* | Left Trigger (`LT`) |
-| **Sprint** | `Left Shift` | `A` |
-| **Confirm / Accept** | `Enter` | `A` |
-| **Jump / Handbrake** | `Space` | `X` |
-| **Reload / Cancel / Back** | `R` / `Backspace` | `B` |
-| **Enter / Exit Vehicle** | `F` | `Y` |
-| **Interact / Context** | `E` | D-Pad Right |
-| **Weapon Wheel** | `Tab` / **Mouse Side Button 4** | Left Bumper (`LB`) |
-| **Take Cover** | `Q` / **Mouse Side Button 5** | Right Bumper (`RB`) |
+| **Jump / Climb / Confirm** | `Space` / `Enter` | `A` |
+| **Run / Sprint** (press again to sprint) | `Left Shift` | Left Stick Click (`L3`) |
+| **Reload / Melee** | `R` | `X` |
+| **Crouch / Back** | `C` / `Left Ctrl` / `Backspace` | `B` |
+| **Interact / Enter / Exit Vehicle** | `F` / `E` | `Y` |
+| **Loadout / Holster** | `Tab` / **Mouse Side Button 4** | Left Bumper (`LB`) |
+| **Take Cover** | `Q` | Right Bumper (`RB`) |
+| **Look Behind** | **Middle Mouse Click** | Right Stick Click (`R3`) |
+| **Focus** | **Mouse Side Button 5** | `L3` + `R3` |
 | **Cycle Weapons / D-Pad Left-Right** | **Mouse Scroll Wheel** | D-Pad Left / Right |
-| **Crouch / Stealth** | `Left Ctrl` | Left Stick Click (`L3`) |
-| **Look Behind** | `C` / **Middle Mouse Click** | Right Stick Click (`R3`) |
-| **Phone / D-Pad** | `1` `2` `3` `4` *(or Arrow Keys)* | D-Pad Up / Down / Left / Right |
-| **Camera Mode / View** | `V` | View / Select |
-| **Pause / Map** | `Esc` / `P` / `M` | Menu / Start |
+| **Phone / Objective / Radio / Explosives** | `1` `2` `3` `4` *(or Arrow Keys; `G` = D-Pad Right)* | D-Pad Up / Down / Left / Right |
+| **Change Camera** | `V` | D-Pad Down + `X` |
+| **Map** | `M` | View |
+| **Pause** | `Esc` / `P` | Menu |
 | **Larp Settings Menu** | **`F10`** | — |
 | **Larp Performance Overlay** | **`F9`** | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
+
+These follow GTA 6's **Default** control scheme. `controls.ini` names keep their meaning (`sprint` runs / sprints, `jump` jumps, ...); a pad button's name (`a`, `x`, `ls`, ...) binds that button.
 
 ### Optional Vehicle Controls (off by default)
 - **Keyboard driving** (`keyboard_driving = 1` in `controls.ini`, or `LARP_KEYBOARD_DRIVING=1`): in the driver's seat (not aircraft), `W` / `S` are gas / brake, `Shift` / `Ctrl` lean, and the right / left mouse buttons are `LB` / `RB`.

@@ -264,7 +264,7 @@ fn load_config() -> &'static Bindings {
         VEHICLE_AUTO_CENTER.store(auto_center, Ordering::Relaxed);
         KEYBOARD_DRIVING.store(keyboard_driving, Ordering::Relaxed);
 
-        let key_for = |names: &[&str], default: u8| -> Vec<u8> {
+        let key_for = |names: &[&str], default: &[u8]| -> Vec<u8> {
             for &name in names {
                 if let Some(raw) = custom.get(name) {
                     let parsed: Vec<u8> = raw
@@ -276,44 +276,49 @@ fn load_config() -> &'static Bindings {
                     }
                 }
             }
-            vec![default]
+            default.to_vec()
         };
 
         // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
         // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
         // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
         let mut buttons: Vec<(u8, u32)> = Vec::new();
-        let mut push_bind = |names: &[&str], default: u8, bit: u32| {
+        let mut push_bind = |names: &[&str], default: &[u8], bit: u32| {
             for vk in key_for(names, default) {
                 buttons.push((vk, bit));
             }
         };
-        push_bind(&["menu", "start"], 0x1B, MENU);
-        push_bind(&["pause"], b'P', MENU);
-        push_bind(&["view", "back", "select"], b'V', VIEW);
-        push_bind(&["map"], b'M', MENU);
-        push_bind(&["a", "sprint"], 0x10, A);
-        push_bind(&["confirm"], 0x0D, A);
-        push_bind(&["x", "jump"], 0x20, X);
-        push_bind(&["b", "reload"], b'R', B);
-        push_bind(&["cancel"], 0x08, B);
-        push_bind(&["y", "enter_vehicle"], b'F', Y);
-        push_bind(&["interact"], b'E', RIGHT);
-        push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-        push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-        push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-        push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-        push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-        push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-        push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-        push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+        // GTA 6's Default control scheme: the pad's A jumps, X reloads / melees,
+        // B crouches (back in menus), Y interacts and enters vehicles, the left
+        // stick pressed runs / sprints, View is the map and camera changes are
+        // d-pad down + X. Each control's own name comes first; the pad
+        // button's name (`a`, `x`, ...) still works.
+        push_bind(&["menu", "start"], &[0x1B], MENU);
+        push_bind(&["pause"], &[b'P'], MENU);
+        push_bind(&["map", "view", "back", "select"], &[b'M'], VIEW);
+        push_bind(&["camera"], &[b'V'], DOWN | X);
+        push_bind(&["jump", "a"], &[0x20], A);
+        push_bind(&["confirm"], &[0x0D], A);
+        push_bind(&["reload", "x", "melee"], &[b'R'], X);
+        push_bind(&["crouch", "b"], &[b'C', 0x11], B);
+        push_bind(&["cancel"], &[0x08], B);
+        push_bind(&["enter_vehicle", "y", "interact"], &[b'F', b'E'], Y);
+        push_bind(&["weapon_wheel", "lb"], &[0x09], LEFT_SHOULDER);
+        push_bind(&["cover", "rb"], &[b'Q'], RIGHT_SHOULDER);
+        push_bind(&["sprint", "ls"], &[0x10], LEFT_STICK);
+        // Middle mouse button as well (below).
+        push_bind(&["look_behind", "rs"], &[], RIGHT_STICK);
+        push_bind(&["dpadup", "dpad_up"], &[0x26], UP);
+        push_bind(&["dpaddown", "dpad_down"], &[0x28], DOWN);
+        push_bind(&["dpadleft", "dpad_left"], &[0x25], LEFT);
+        push_bind(&["dpadright", "dpad_right"], &[0x27, b'G'], RIGHT);
         buttons.push((b'1', UP));
         buttons.push((b'2', DOWN));
         buttons.push((b'3', LEFT));
         buttons.push((b'4', RIGHT));
 
         let single_key = |names: &[&str], default: u8| -> u8 {
-            key_for(names, default).into_iter().next().unwrap_or(default)
+            key_for(names, &[default]).into_iter().next().unwrap_or(default)
         };
 
         tracing::info!(
@@ -351,7 +356,6 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
     const VK_RBUTTON: u8 = 0x02;
     const VK_MBUTTON: u8 = 0x04;
     const VK_XBUTTON1: u8 = 0x05;
-    const VK_XBUTTON2: u8 = 0x06;
 
     // In the order `load_config` binds them, which puts a control's named
     // action (sprint, enter_vehicle, interact, ...) before its extra keys.
@@ -384,7 +388,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::Left, keys(LEFT)),
         (C::Right, keys(RIGHT)),
         (C::LeftShoulder, then(keys(LEFT_SHOULDER), &[VK_XBUTTON1])),
-        (C::RightShoulder, then(keys(RIGHT_SHOULDER), &[VK_XBUTTON2])),
+        (C::RightShoulder, keys(RIGHT_SHOULDER)),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then(keys(RIGHT_STICK), &[VK_MBUTTON])),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
@@ -753,7 +757,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         buttons |= LEFT_SHOULDER;
     }
     if mb & MB_X2 != 0 {
-        buttons |= RIGHT_SHOULDER;
+        // Focus: both sticks pressed in together.
+        buttons |= LEFT_STICK | RIGHT_STICK;
     }
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
@@ -869,19 +874,21 @@ mod tests {
         Bindings {
             buttons: vec![
                 (0x1B, MENU),
-                (b'V', VIEW),
-                (0x10, A),
+                (b'M', VIEW),
+                (b'V', DOWN | X),
+                (0x20, A),
                 (0x0D, A),
-                (0x20, X),
-                (b'R', B),
+                (b'R', X),
+                (b'C', B),
+                (0x11, B),
                 (0x08, B),
                 (b'F', Y),
-                (b'E', RIGHT),
+                (b'E', Y),
                 (0x27, RIGHT),
+                (b'G', RIGHT),
                 (0x09, LEFT_SHOULDER),
                 (b'Q', RIGHT_SHOULDER),
-                (0x11, LEFT_STICK),
-                (b'C', RIGHT_STICK),
+                (0x10, LEFT_STICK),
             ],
             left_trigger_vk: b'Z',
             right_trigger_vk: b'X',
@@ -907,14 +914,17 @@ mod tests {
     fn prompts_get_the_keys_that_drive_each_control() {
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&default_bindings());
-        // Issue #62: the prompts named the stand-in pad's keys (Y, X, C, F, ...)
-        // while mouse & keyboard reads these.
-        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
-        assert_eq!(keys_of(&bound, C::X), vec![0x20]);
-        assert_eq!(keys_of(&bound, C::A), vec![0x10, 0x0D]);
-        assert_eq!(keys_of(&bound, C::Right), vec![b'E', 0x27]);
-        assert_eq!(keys_of(&bound, C::LeftStick), vec![0x11]);
-        assert_eq!(keys_of(&bound, C::RightStick), vec![b'C', 0x04]);
+        // Issue #62: the prompts name the keys mouse & keyboard reads (GTA 6's
+        // Default scheme).
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F', b'E']);
+        assert_eq!(keys_of(&bound, C::X), vec![b'R']);
+        assert_eq!(keys_of(&bound, C::A), vec![0x20, 0x0D]);
+        assert_eq!(keys_of(&bound, C::B), vec![b'C', 0x11, 0x08]);
+        assert_eq!(keys_of(&bound, C::Right), vec![0x27, b'G']);
+        assert_eq!(keys_of(&bound, C::View), vec![b'M']);
+        assert_eq!(keys_of(&bound, C::LeftStick), vec![0x10]);
+        assert_eq!(keys_of(&bound, C::RightShoulder), vec![b'Q']);
+        assert_eq!(keys_of(&bound, C::RightStick), vec![0x04]);
         assert_eq!(keys_of(&bound, C::LeftShoulder), vec![0x09, 0x05]);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01, b'X']);
         assert_eq!(keys_of(&bound, C::LeftTrigger), vec![0x02, b'Z']);
@@ -930,7 +940,7 @@ mod tests {
         cfg.buttons.push((b'F', Y));
         cfg.right_trigger_vk = 0x01;
         let bound = bound_keys_of(&cfg);
-        assert_eq!(keys_of(&bound, C::Y), vec![b'F']);
+        assert_eq!(keys_of(&bound, C::Y), vec![b'F', b'E']);
         assert_eq!(keys_of(&bound, C::RightTrigger), vec![0x01]);
     }
 
