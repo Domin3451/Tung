@@ -126,6 +126,12 @@ impl Store {
     }
 }
 
+/// The folder of this device's blobs, once it is known: what is kept by
+/// adapter, driver and capture mode beside them lies there (`super::used`).
+pub(crate) fn scoped() -> Option<PathBuf> {
+    store()?.entries.clone()
+}
+
 fn store() -> Option<&'static Store> {
     static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
