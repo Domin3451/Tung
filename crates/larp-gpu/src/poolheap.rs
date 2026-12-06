@@ -436,7 +436,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
 /// The size and alignment of a texture of `desc` made castable to `casts`,
 /// where there are any and the host has the call that says.
 fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[u32]) -> Option<(u64, u64)> {
-    use windows::Win32::Graphics::Direct3D12::{D3D12_MIP_REGION, D3D12_RESOURCE_DESC1, ID3D12Device12};
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_MIP_REGION, D3D12_RESOURCE_ALLOCATION_INFO1, D3D12_RESOURCE_DESC1, ID3D12Device12,
+    };
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     use windows::core::Interface;
     if casts.is_empty() {
@@ -458,8 +460,9 @@ fn castable_info(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC, casts: &[
     };
     let formats: Vec<DXGI_FORMAT> = casts.iter().map(|&f| DXGI_FORMAT(f as i32)).collect();
     let (count, list) = (formats.len() as u32, formats.as_ptr());
-    // SAFETY: one description, its one list of `count` formats.
-    let info = unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), None) };
+    let mut info1 = D3D12_RESOURCE_ALLOCATION_INFO1::default();
+    // SAFETY: one description, its one list of `count` formats, and a writable `info1`.
+    let info = unsafe { device.GetResourceAllocationInfo3(0, 1, &desc1, Some(&count), Some(&list), Some(&mut info1)) };
     (info.SizeInBytes != u64::MAX && info.Alignment != 0).then_some((info.SizeInBytes, info.Alignment))
 }
 

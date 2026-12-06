@@ -84,6 +84,23 @@ fn entries() -> Option<PathBuf> {
     )
 }
 
+/// Extracts `blob`'s host bytes, returning empty when pointer or length is null/zero.
+///
+/// # Safety
+/// `blob` must be a live COM blob returned by `GetCachedBlob()`.
+unsafe fn blob_bytes(blob: &windows::Win32::Graphics::Direct3D::ID3DBlob) -> &[u8] {
+    // SAFETY: caller ensures `blob` is live; null/zero pointers yield an empty slice.
+    unsafe {
+        let ptr = blob.GetBufferPointer().cast::<u8>();
+        let len = blob.GetBufferSize();
+        if ptr.is_null() || len == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(ptr, len)
+        }
+    }
+}
+
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
 /// a hash of the blob header's version, vendor and device, its build, its
 /// shader interface key and the driver's cache UUID
@@ -114,8 +131,7 @@ fn vkd3d_host() -> Option<&'static str> {
         // SAFETY: a live pipeline; the header is copied out before the blob is let go.
         let header = unsafe { pso.GetCachedBlob() }.ok().and_then(|blob| {
             // SAFETY: the blob's own bytes, alive until it is released.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+            let bytes = unsafe { blob_bytes(&blob) };
             // Version, vendor, device (12 bytes), a checksum of the
             // contents (4), then build, interface key and UUID (32).
             (bytes.len() >= 48).then(|| [&bytes[..12], &bytes[16..48]].concat())
@@ -536,7 +552,7 @@ pub(crate) fn pipeline(
     // SAFETY: a live pipeline; the blob is copied out before it is let go.
     let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
         // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
+        let bytes = unsafe { blob_bytes(&blob) };
         Arc::<[u8]>::from(bytes)
     });
     drop(getting);
