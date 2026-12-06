@@ -364,10 +364,19 @@ fn header(blob: &[u8]) -> [u8; HEADER] {
     header
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WarmMode {
+    Off,
+    /// Skip graphics and mesh pipelines whose blob is on disk (live play warmup).
+    GraphicsOnly,
+    /// Skip all pipelines including compute whose blob is on disk (offline precompile).
+    All,
+}
+
 thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
-    static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static WARMING: std::cell::Cell<(WarmMode, bool)> = const { std::cell::Cell::new((WarmMode::Off, false)) };
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
@@ -377,9 +386,20 @@ thread_local! {
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
-    WARMING.set((warming, false));
+    let mode = if warming { WarmMode::GraphicsOnly } else { WarmMode::Off };
+    WARMING.set((mode, false));
     let made = make();
-    let (_, passed) = WARMING.replace((false, false));
+    let (_, passed) = WARMING.replace((WarmMode::Off, false));
+    (made, passed)
+}
+
+/// Like [`unless_on_disk`], but also skips compute pipelines whose blob is
+/// already on disk: used by offline precompilation, which keeps no pipelines
+/// in memory.
+pub(crate) fn unless_on_disk_all<T>(make: impl FnOnce() -> T) -> (T, bool) {
+    WARMING.set((WarmMode::All, false));
+    let made = make();
+    let (_, passed) = WARMING.replace((WarmMode::Off, false));
     (made, passed)
 }
 
@@ -520,8 +540,14 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
-        WARMING.set((true, true));
+    let mode = WARMING.get().0;
+    let should_skip = match mode {
+        WarmMode::Off => false,
+        WarmMode::GraphicsOnly => kind != "compute",
+        WarmMode::All => true,
+    };
+    if should_skip && store.is_some_and(|store| store.on_disk(name)) {
+        WARMING.set((mode, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
@@ -759,6 +785,16 @@ pub(crate) fn end() {
         std::thread::sleep(Duration::from_millis(10));
     }
     say("the end");
+}
+
+/// Waits for every queued pipeline blob to finish writing to disk (used by
+/// offline precompilation before the process exits).
+pub(crate) fn flush() {
+    let began = Instant::now();
+    while COUNTS.queue.load(Relaxed) > 0 && began.elapsed() < Duration::from_secs(300) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    say("precompile end");
 }
 
 /// The counts' line, said `at` a save of the list, the end, or the

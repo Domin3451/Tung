@@ -13,6 +13,7 @@ larp-pe.workspace = true
 larp-loader.workspace = true
 larp-hle.workspace = true
 larp-shader = { workspace = true, features = ["host"] }
+larp-pipeline.workspace = true
 larp-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
