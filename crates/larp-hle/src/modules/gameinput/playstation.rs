@@ -341,14 +341,21 @@ pub(super) fn set_levels(left: f32, right: f32) {
 
 /// Maps a scalar trigger rumble level (`0.0..=1.0`) to DualSense adaptive-trigger
 /// vibration (`0x26`) with dynamic frequency (`28..=80` Hz), or `0x21` rigid wall
-/// when `DARNER_DS_TRIGGER_RUMBLE=wall`.
+/// when `LARP_DS_TRIGGER_RUMBLE=wall` (or legacy `DARNER_DS_TRIGGER_RUMBLE=wall`).
+fn trigger_rumble_wall_mode() -> bool {
+    std::env::var("LARP_DS_TRIGGER_RUMBLE")
+        .or_else(|_| std::env::var("DARNER_DS_TRIGGER_RUMBLE"))
+        .as_deref()
+        == Ok("wall")
+}
+
 fn vibration(level: f32) -> Trigger {
     if level <= 0.0 {
         return [0u8; 11];
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
-    if std::env::var("DARNER_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
+    if trigger_rumble_wall_mode() {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
@@ -1242,9 +1249,6 @@ mod host {
                 && !wrote.is_null()
             {
                 let outgoing_triggers = resolve_trigger_transition(sent_triggers, wanted_triggers);
-                sent = wanted;
-                sent_triggers = wanted_triggers;
-                sent_lightbar = true;
                 let report = rumble_report_with_lightbar(
                     kind,
                     bluetooth,
@@ -1254,7 +1258,11 @@ mod host {
                     outgoing_triggers,
                     lightbar,
                 );
-                if !write(handle, wrote, &report) && !write_failed {
+                if write(handle, wrote, &report) {
+                    sent = wanted;
+                    sent_triggers = wanted_triggers;
+                    sent_lightbar = true;
+                } else if !write_failed {
                     write_failed = true;
                     tracing::info!(
                         pad = kind.name(),
