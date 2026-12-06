@@ -31,6 +31,12 @@ pub fn run(
     }
 
     let images = cfg.cache_subdir("images")?;
+    if execute
+        && let Err(e) = crate::shaders_cmd::auto_import_bundled_hints(&cfg, exe.parent())
+    {
+        tracing::warn!(error = %e, "bundled shader hints auto-import failed");
+        eprintln!("hints          auto-import skipped: {e}");
+    }
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     // Our replacement shaders, before the title starts.
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;

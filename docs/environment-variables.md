@@ -12,6 +12,10 @@
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+| `larp.exe shaders export <out.hints> [--from <file.hints>...] [--no-local] [--build <label>]` | Exports recorded pipelines (`created-pipelines.bin` + `quad-pipelines.txt`) from your local cache (and/or merges existing `.hints` files) into a compressed, BLAKE3-checksummed `.hints` bundle containing **no copyrighted game shader code**. |
+| `larp.exe shaders info <file.hints>` | Verifies a `.hints` recording's checksum and prints its build label, pipeline count, quad-mask variant count, and unique shader hashes per stage. |
+| `larp.exe shaders import <file.hints> [<game_path>...] [--jobs <N>]` | Resolves shader hashes from a shared `.hints` file against your own game files (`LARP_GAME_DIR` or explicit paths) and populates `<cache_dir>\pipelines\`. |
+| `larp.exe shaders precompile [<file.hints>] [--game <path>...] [--jobs <N>] [--shaders-only]` | Translates recorded shaders into `<cache_dir>\shaders\` and compiles host D3D12 pipelines into `<cache_dir>\pipelines\blobs*\` offline (skipping already-cached blobs). Pass `<file.hints>` to import and precompile in one step, or `--shaders-only` to skip host D3D12 compilation. |
 
 ---
 
@@ -72,6 +76,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_LEAVE_OUT` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines should be skipped. |
 | `LARP_PRELOAD_THREADS` | `low`, `medium`, `high`, `max`, `<1..32>` | `high` (75%) | Worker thread count for background shader/pipeline compilation. |
 | `LARP_PRELOAD` | `0`, `1` | `0` | Pipeline preload run: makes the pipelines earlier runs listed, saves the list and blobs, then exits before any input, so the next start's menu hold is short. `LARP_PRELOAD_FLUSH_S` (default `10`) is the wait for the blob writer before exiting. |
+| `LARP_SHADERS_HINTS` | `<file.hints>`, `<folder>`, `0`/`off` | auto (`Larp\hints\*.hints`, `Larp\*.hints`, `Larp\bin\hints\*.hints`, `Larp\bin\*.hints`) | Bundled `.hints` shader recordings automatically imported into `<cache_dir>\pipelines\` on launch (`larp run --execute`) and before `larp shaders precompile`, so startup warmup compiles them automatically with no extra steps. Already-imported files are skipped in <1 ms via `<cache_dir>\pipelines\imported-hints.txt`. Set `0`/`off` to disable. |
 | `LARP_WORKER_STACK_MB` | `0`, `<1..1024>` | `64` under Wine, Rust default elsewhere | Stack size of the pipeline worker threads. Under Wine, vkd3d-proton's DXIL to SPIR-V translation can recurse past the 2 MiB default. Reserved, not committed. `0` = Rust default (2 MiB). |
 | `LARP_GUARD_HOT` | `<ms>`, `0` | `20` under Wine, `0` elsewhere | A guarded memory block the title writes again within this time of its guarding stays unguarded that long and is re-copied at each refresh instead. Fewer write faults and protection changes, which are far more costly under Wine. `0` = off. |
 | `LARP_WINE_NO_SPARSE` | `0`, `1` | `1` under Wine, `0` elsewhere | No reserved (tiled) buffers: ray tracing structure memory, the positions pool and streamed geometry buffers are made whole. Works around an NVIDIA driver GPU VA mapping failure under Proton + vkd3d-proton (`intermapRegisterDmaMapping: Failed to insert new mapping node`) that took the whole PC down. `0` = keep reserved buffers. |
