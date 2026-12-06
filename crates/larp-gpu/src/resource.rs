@@ -621,6 +621,73 @@ pub(crate) fn family(format: u32) -> u32 {
 /// sRGB formats and their linear twins.
 pub(crate) const SRGB: [(u32, u32); 3] = [(29, 28), (91, 87), (93, 88)];
 
+/// `LARP_CASTABLE_FORMATS=1`: sRGB textures with unordered access are made
+/// typed linear with their sRGB format in the cast list, so the copy keeps
+/// RDNA4 DCC and both the sRGB and the linear views stay valid. Off by
+/// default: such textures are typeless, as before.
+fn castable_formats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_CASTABLE_FORMATS").is_some_and(|v| v == "1"))
+}
+
+/// The whole cast list a typed linear copy of the sRGB format `srgb` is made
+/// with: its linear base and sRGB format first, then every other typed
+/// format of the family a title may view it in (`_UINT`, `_SINT`).
+/// `_SNORM` is never in it (relaxed casting forbids `_SNORM` <-> `_UNORM`).
+/// Empty for every other format.
+fn cast_list(srgb: u32) -> &'static [u32] {
+    match srgb {
+        // R8G8B8A8: UNORM, UNORM_SRGB, UINT, SINT.
+        29 => &[28, 29, 30, 32],
+        // B8G8R8A8 and B8G8R8X8 have no integer formats.
+        91 => &[87, 91],
+        93 => &[88, 93],
+        _ => &[],
+    }
+}
+
+/// The driver refused a castable copy ([`host_texture`]): later textures
+/// are made typeless without asking again.
+static CASTABLE_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The linear twin and the sRGB format itself, for a typed copy that stays
+/// compressed: `Some([linear, srgb])` for 29/91/93, `None` otherwise.
+fn castable_formats_for(format: u32) -> Option<[u32; 2]> {
+    let &(srgb, linear) = SRGB.iter().find(|&&(srgb, _)| srgb == format)?;
+    Some([linear, srgb])
+}
+
+/// Whether the host can make the textures of [`castable_formats_for`]: the
+/// run asked with `LARP_CASTABLE_FORMATS=1`, and the card takes enhanced
+/// barriers and relaxed format casting (`D3D12_OPTIONS12`) through
+/// `ID3D12Device10`. Asked once.
+fn castable_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        if !castable_formats() {
+            return false;
+        }
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let (device, _relaxed, _device10) = host.format_casting();
+        if device.is_none() {
+            return false;
+        }
+        use windows::Win32::Graphics::Direct3D12::*;
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+        // SAFETY: a feature structure of its size.
+        let known = unsafe {
+            host.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS12,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        known.is_ok() && options.EnhancedBarriersSupported.as_bool()
+    })
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
@@ -1554,7 +1621,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts)) = host_texture(&r.desc, layout, clear, Some(&r.host.casts), at) else {
+        let Some((texture, casts, made_layout)) =
+            host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
+        else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1582,7 +1651,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth textures: one with unordered access made"
             );
         }
-        let mut host = HostTexture::new(texture, layout);
+        let mut host = HostTexture::new(texture, made_layout);
         host.filled = fills(&r.desc);
         if !casts.is_empty() {
             use crate::formatviews::{N, add};
@@ -2193,19 +2262,54 @@ fn host_texture(
     clear: *const c_void,
     title: Option<&[u32]>,
     at: usize,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Box<[u32]>)> {
+) -> Option<(
+    windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    Box<[u32]>,
+    u32,
+)> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
     if desc.dimension == BUFFER {
         return None;
     }
     let host = crate::host::host()?;
-    let d = host_desc(desc);
+    let mut d = host_desc(desc);
     const TARGET: u32 = 1;
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
     if desc.flags & DEPTH != 0 && desc.flags & UNORDERED != 0 {
         DEPTH_UNORDERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    // The castable path (RedHex `castable_formats_for`, commit 36f4d3b9):
+    // an sRGB texture with unordered access is made typed in its linear
+    // twin with the sRGB format in the cast list. The probe repeats
+    // `host_desc`'s format mapping before its typeless fallback, so it
+    // still names 29/91/93 where `d` already names the typeless family.
+    // Title textures made committed only (`at == 0`, `title`): alias-pool
+    // members and textures placed in a heap of the layer's (`texheap`,
+    // which takes no cast list) stay legacy, and so does every texture once
+    // the driver refused one ([`CASTABLE_REFUSED`]).
+    let probe = {
+        let mut f = pc_format(desc.format);
+        if desc.flags & (TARGET | UNORDERED) != 0 {
+            f = target_format(f);
+        }
+        f
+    };
+    let castable = (d.flags & UNORDERED != 0)
+        .then(|| castable_formats_for(probe))
+        .flatten()
+        .filter(|_| {
+            at == 0
+                && title.is_some()
+                && !CASTABLE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+                && castable_supported()
+        });
+    // The legacy typeless copy, for the fallback when the driver refuses
+    // the cast list.
+    let legacy = d;
+    if let Some([linear, _]) = castable {
+        d.format = linear;
     }
     // The clear value names the format too: format, then color or depth
     // and stencil (5 words).
@@ -2218,6 +2322,15 @@ fn host_texture(
         }
         value
     });
+    // The castable copy's clear value names its own (linear) format: a fast
+    // clear works in the format the resource is made in. The legacy copy
+    // keeps the title's.
+    let castable_clear = castable.and_then(|[linear, _]| {
+        clear_value.map(|mut value| {
+            value[0] = linear;
+            value
+        })
+    });
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -2225,7 +2338,7 @@ fn host_texture(
     // For `crate::host::note_texture`: a title's texture object, or one made
     // for a texture the title placed in memory itself.
     let what = if title.is_some() { "texture" } else { "placed texture" };
-    let name = |t: &ID3D12Resource, castable: bool| {
+    let name = |t: &ID3D12Resource, castable: bool, d: &ResourceDesc| {
         crate::host::name(t, || {
             format!(
                 "texture {}x{} f{} flags {:#x}{}",
@@ -2242,14 +2355,21 @@ fn host_texture(
     // own, which the title's streaming would make by the thousand a second.
     let Some(title) = title else {
         let _zone = larp_tracy::zone!("host texture: placed in a heap");
-        let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
-        let texture = crate::texheap::texture(host, (&raw const d).cast(), state)?;
-        name(&texture, false);
+        let legacy = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+        let texture = crate::texheap::texture(host, (&raw const d).cast(), legacy)?;
+        name(&texture, false, &d);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default()));
+        return Some((texture, Box::default(), state));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+    if let Some([_, srgb]) = castable {
+        for f in cast_list(srgb).iter().map(|&f| pc_format(f)) {
+            if f != 0 && f != d.format && !casts.contains(&f) {
+                casts.push(f);
+            }
+        }
+    }
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
         crate::formatviews::add(crate::formatviews::N::NoCap, 1);
         casts.clear();
@@ -2257,7 +2377,7 @@ fn host_texture(
     // SAFETY: the description has the host layout (checked size, same
     // fields).
     let plain = unsafe { std::ptr::from_ref(&d).cast::<D3D12_RESOURCE_DESC>().read() };
-    let desc1 = D3D12_RESOURCE_DESC1 {
+    let mut desc1 = D3D12_RESOURCE_DESC1 {
         Dimension: plain.Dimension,
         Alignment: plain.Alignment,
         Width: plain.Width,
@@ -2272,7 +2392,17 @@ fn host_texture(
     };
     let pooled = std::cell::Cell::new(false);
     let in_pool = if at != 0 { crate::poolheap::texture(at, &plain) } else { None };
-    let make = |casts: &[u32]| {
+    // Made in `state`, the castable copy too: the title's barriers of it
+    // start from the layout it created the texture in (`crate::barriers`,
+    // whose entries are translated by themselves), so a copy made in
+    // COMMON would be named in a layout it is not in by the first one, and
+    // used as a target or for unordered access in COMMON by a title that
+    // created it in that layout. (RedHex 36f4d3b9 made it in COMMON.)
+    let commit_layout = state;
+    let make = |casts: &[u32],
+                desc1: &D3D12_RESOURCE_DESC1,
+                clear_value: Option<&[u32; 5]>,
+                d: &ResourceDesc| {
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
@@ -2284,9 +2414,9 @@ fn host_texture(
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
-                    &desc1,
+                    desc1,
                     D3D12_BARRIER_LAYOUT(state as i32),
-                    clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                    clear_value.map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
                     &mut texture,
                 )
@@ -2319,9 +2449,9 @@ fn host_texture(
             device.CreateCommittedResource3(
                 &heap,
                 D3D12_HEAP_FLAG_NONE,
-                &desc1,
-                D3D12_BARRIER_LAYOUT(state as i32),
-                clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
+                desc1,
+                D3D12_BARRIER_LAYOUT(commit_layout as i32),
+                clear_value.map(|v| std::ptr::from_ref(v).cast()),
                 None::<&ID3D12ProtectedResourceSession>,
                 (!formats.is_empty()).then_some(formats.as_slice()),
                 &mut texture,
@@ -2329,7 +2459,32 @@ fn host_texture(
         };
         made.map(|()| texture)
     };
-    let mut made = make(&casts);
+    let mut made = make(
+        &casts,
+        &desc1,
+        if castable.is_some() { castable_clear.as_ref() } else { clear_value.as_ref() },
+        &d,
+    );
+    if castable.is_some() && !matches!(made, Ok(Some(_))) {
+        // Once refused, no later texture asks again (each would be made
+        // twice).
+        if !CASTABLE_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                error = ?made.as_ref().err(),
+                desc = ?d,
+                ?casts,
+                "castable host texture refused: this and every later one is made typeless instead (said once)"
+            );
+        }
+        d = legacy;
+        casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
+        if !casts.is_empty() && crate::formatviews::casting().is_none() {
+            crate::formatviews::add(crate::formatviews::N::NoCap, 1);
+            casts.clear();
+        }
+        desc1.Format = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(d.format as i32);
+        made = make(&casts, &desc1, clear_value.as_ref(), &d);
+    }
     if !casts.is_empty() && !matches!(made, Ok(Some(_))) {
         crate::formatviews::add(crate::formatviews::N::Failed, 1);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -2343,7 +2498,7 @@ fn host_texture(
             );
         });
         casts.clear();
-        made = make(&casts);
+        made = make(&casts, &desc1, clear_value.as_ref(), &d);
     }
     match made {
         Ok(Some(t)) => {
@@ -2351,12 +2506,12 @@ fn host_texture(
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
-            name(&t, !casts.is_empty());
+            name(&t, !casts.is_empty(), &d);
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice()))
+            Some((t, casts.into_boxed_slice(), commit_layout))
         }
         made => {
-            tracing::warn!(error = ?made.err(), desc = ?d, layout = state, "no host texture");
+            tracing::warn!(error = ?made.err(), desc = ?d, layout = commit_layout, "no host texture");
             None
         }
     }
@@ -3010,7 +3165,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3388,3 +3543,42 @@ static RESOURCE_FUNCTIONS: Table<32> = {
     f[14] = heap_properties as *const (); // 0x70
     Table(f)
 };
+
+#[cfg(test)]
+mod castable_tests {
+    use super::*;
+
+    #[test]
+    fn castable_formats_are_the_srgb_format_and_its_linear_twin() {
+        assert_eq!(castable_formats_for(29), Some([28, 29]));
+        assert_eq!(castable_formats_for(91), Some([87, 91]));
+        assert_eq!(castable_formats_for(93), Some([88, 93]));
+        for f in [28, 87, 88, 90, 92, 30, 32, 31, 0] {
+            assert_eq!(castable_formats_for(f), None);
+        }
+        assert_eq!(cast_list(29), &[28, 29, 30, 32]);
+        assert_eq!(cast_list(91), &[87, 91]);
+        assert_eq!(cast_list(93), &[88, 93]);
+        assert!(cast_list(28).is_empty());
+    }
+
+    #[test]
+    fn srgb_with_unordered_access_stays_typeless_without_the_switch() {
+        // `host_desc` keeps the legacy typeless fallback; `host_texture`
+        // overrides it to linear only behind `LARP_CASTABLE_FORMATS=1`.
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 8,
+            height: 8,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 29,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 4,
+        };
+        assert_eq!(host_desc(&desc).format, family(29));
+    }
+}
