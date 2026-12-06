@@ -188,6 +188,9 @@ pub fn loop_report() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 pure loop-invariant code motion to dominating loop preheaders.
+///   256 redundant adjacent and read-after-read `dx.op.barrier` elimination.
+///   512 profitability-gated uniform heap handle hoisting.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
