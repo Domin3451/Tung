@@ -100,6 +100,11 @@ pub(crate) struct Shadow {
     seen: AtomicU64,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// Skip `Owner::Taken` sub-ranges during `Shadow::copy` (true for windows
+    /// created clean of `Owner::Taken`, protecting against later `WindowBefore`
+    /// overlaps; false for fallback `window_over_taken` windows whose initial
+    /// ask itself intersected a taken buffer).
+    skip_taken: bool,
     /// `buffer` is in the card's memory and `data` maps it there
     /// (write-combined, over the bus): the CPU writes it and must not read
     /// it ([`WINDOW_MAPPED_MOST`]).
@@ -1754,6 +1759,7 @@ impl Shadow {
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
+            skip_taken: true,
             mapped: false,
             owned: false,
             taken: false,
@@ -2861,7 +2867,7 @@ impl Shadow {
         if from >= to {
             return 0;
         }
-        if !self.owned && crate::regions::touches_taken(from, to - from) {
+        if !self.owned && self.skip_taken && crate::regions::touches_taken(from, to - from) {
             let taken = crate::regions::taken_in(from, to);
             let mut copied = 0;
             for (lo, hi) in outside(from, to, taken) {
@@ -4628,9 +4634,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
         crate::descriptor::stage::changed(start, start + len);
         return Some(shadow);
     }
-    // Partly over a taken buffer (`crate::wcheap`): mirrored as any window,
-    // its bytes there title memory's (counted, and said).
-    if crate::regions::touches_taken(start as usize, len as usize) {
+    // Partly over a taken buffer (`crate::wcheap`): reached only when the
+    // ask `[address, end)` itself intersected `Owner::Taken` (so clamping
+    // returned `None`). Keep pre-existing fallback behavior: log it and
+    // allow `Shadow::copy` to mirror the range rather than leaving it empty.
+    let over_taken = crate::regions::touches_taken(start as usize, len as usize);
+    if over_taken {
         crate::regions::window_over_taken(
             address as usize,
             (end - address) as usize,
@@ -4660,6 +4669,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool) -> Option<Arc<Shadow>> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.skip_taken = !over_taken;
     shadow.mapped = is_mapped;
     let shadow = Arc::new(shadow);
     note(&shadow);
