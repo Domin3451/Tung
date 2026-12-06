@@ -133,7 +133,8 @@ pub fn run(
     //   LARP_PROMPTS=auto (default), chosen once at start:
     //     LARP_CONTROLS=mnk                      -> keyboard key caps
     //     a DualSense/DS4 pad is connected       -> PlayStation prompts
-    //     LARP_CONTROLS=pad, or an XInput pad    -> stock Xbox prompts
+    //     LARP_CONTROLS=pad, an XInput pad, or a
+    //     Switch Pro-style pad (GameSir Nova...) -> stock Xbox prompts
     //     no controller at all                   -> keyboard key caps
     //   LARP_PROMPTS=playstation|ps|dualsense: force PlayStation prompts
     //   LARP_PROMPTS=keys|keycaps|keyboard|kb: force PC keyboard key-cap prompts
@@ -517,7 +518,8 @@ impl LoaderLock {
 /// The prompt style `LARP_PROMPTS=auto` picks, once at start: key caps when
 /// mouse & keyboard is asked for (`LARP_CONTROLS=mnk`) or no controller is
 /// connected, PlayStation symbols for a DualSense/DS4, else the stock Xbox
-/// prompts (`None`).
+/// prompts (`None`), which a Switch Pro-style pad gets too (the title has no
+/// Nintendo glyphs).
 fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
     use larp_hle::modules::gameinput::{self, mouse::ControlsMode};
     let mode = gameinput::mouse::controls_mode();
@@ -525,6 +527,7 @@ fn auto_prompt_style() -> Option<larp_game::prompts::Style> {
         mode,
         gameinput::playstation_pad_present,
         gameinput::xinput_pad_present,
+        gameinput::switch_pad_present,
     );
     tracing::info!(
         controls = match mode {
@@ -548,6 +551,7 @@ fn pick_prompt_style(
     mode: larp_hle::modules::gameinput::mouse::ControlsMode,
     playstation_pad: impl FnOnce() -> bool,
     xinput_pad: impl FnOnce() -> bool,
+    switch_pad: impl FnOnce() -> bool,
 ) -> Option<larp_game::prompts::Style> {
     use larp_game::prompts::Style;
     use larp_hle::modules::gameinput::mouse::ControlsMode;
@@ -555,7 +559,7 @@ fn pick_prompt_style(
         Some(Style::KeyCaps)
     } else if playstation_pad() {
         Some(Style::PlayStation)
-    } else if mode == ControlsMode::Pad || xinput_pad() {
+    } else if mode == ControlsMode::Pad || xinput_pad() || switch_pad() {
         None
     } else {
         Some(Style::KeyCaps)
@@ -570,24 +574,30 @@ mod prompt_style_tests {
 
     #[test]
     fn mouse_and_keyboard_asked_for_shows_key_caps_even_with_pads() {
-        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true), Some(Style::KeyCaps));
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || true, || true, || true), Some(Style::KeyCaps));
     }
 
     #[test]
     fn playstation_pad_shows_playstation_symbols() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false), Some(Style::PlayStation));
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || true, || false, || false), Some(Style::PlayStation));
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || true, || false, || false), Some(Style::PlayStation));
     }
 
     #[test]
     fn xbox_pad_or_pad_mode_keeps_xbox_prompts() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true), None);
-        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || true, || false), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Pad, || false, || false, || false), None);
+    }
+
+    #[test]
+    fn switch_pad_keeps_xbox_prompts_not_key_caps() {
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false, || true), None);
+        assert_eq!(pick_prompt_style(ControlsMode::Mnk, || false, || false, || true), Some(Style::KeyCaps));
     }
 
     #[test]
     fn no_controller_shows_key_caps() {
-        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false), Some(Style::KeyCaps));
+        assert_eq!(pick_prompt_style(ControlsMode::Auto, || false, || false, || false), Some(Style::KeyCaps));
     }
 
     #[test]
@@ -596,6 +606,7 @@ mod prompt_style_tests {
             ControlsMode::Mnk,
             || panic!("PlayStation check asked"),
             || panic!("XInput check asked"),
+            || panic!("Switch check asked"),
         );
         assert_eq!(style, Some(Style::KeyCaps));
     }

@@ -32,6 +32,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_DS_TRIGGERS` | `0`, `1` | `0` (`1` in `launch.ps1`) | Enables DualSense adaptive triggers over USB & Bluetooth. |
 | `LARP_DS_TRIGGER_RUMBLE` | `0`, `1` | `0` | Mirrors controller rumble onto DualSense triggers. |
 | `LARP_DS_LIGHTBAR` | `RRGGBB` hex or `off` | blue | Custom DualSense LED lightbar color (e.g. `FF0080`) or `off`. |
+| `LARP_SWITCH` | `0` | on | `0` stops reading Nintendo Switch Pro-style pads (Pro Controller, GameSir Nova in Switch mode) over HID. |
+| `LARP_SWITCH_IDS` | `vid:pid[,vid:pid]` (hex) | unset | Extra HID ids read as Switch Pro-style pads. |
 
 ### Display, HDR, Upscaling & Frame Generation
 | Variable | Values | Default | Description |
