@@ -12,13 +12,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use super::{
-    A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
-    UP, VIEW, X, Y, KeyState,
+    A, B, DOWN, KeyState, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+    RIGHT_STICK, UP, VIEW, X, Y,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -508,9 +508,15 @@ fn key_held(keys: &[KeyState], vk: u8) -> bool {
     // `gameinput::host::keys()` intentionally omits generic VK_SHIFT/CONTROL/MENU
     // (0x10..=0x12) and reports left/right virtual keys (0xA0..=0xA5) instead.
     match vk {
-        0x10 => keys.iter().any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
-        0x11 => keys.iter().any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
-        0x12 => keys.iter().any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
+        0x10 => keys
+            .iter()
+            .any(|k| matches!(k.virtual_key, 0x10 | 0xA0 | 0xA1)),
+        0x11 => keys
+            .iter()
+            .any(|k| matches!(k.virtual_key, 0x11 | 0xA2 | 0xA3)),
+        0x12 => keys
+            .iter()
+            .any(|k| matches!(k.virtual_key, 0x12 | 0xA4 | 0xA5)),
         _ => keys.iter().any(|k| k.virtual_key == vk),
     }
 }
@@ -555,9 +561,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         for &name in names {
             if let Some(raw) = custom.get(name) {
                 let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
                     return Vec::new();
                 }
                 let parsed: Vec<u8> = trimmed
@@ -609,9 +613,7 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         for &name in names {
             if let Some(raw) = custom.get(name) {
                 let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
+                if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
                     return 0;
                 }
                 if let Some(vk) = trimmed.split(',').find_map(|part| parse_vk(part.trim())) {
@@ -664,7 +666,10 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned());
+            out_lines.push(
+                "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)"
+                    .to_owned(),
+            );
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -858,7 +863,11 @@ fn mutate_and_save(f: impl FnOnce(&mut LiveStore)) -> Result<PathBuf, String> {
 }
 
 pub(crate) fn controls_path() -> PathBuf {
-    store().lock().unwrap_or_else(|e| e.into_inner()).path.clone()
+    store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path
+        .clone()
 }
 
 pub(crate) fn set_capturing_rebind(capturing: bool) {
@@ -1089,9 +1098,8 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         first
     };
     let one = |vk: u8| if vk != 0 { vec![vk] } else { Vec::new() };
-    let mouse_claimed = |vk: u8| {
-        cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk)
-    };
+    let mouse_claimed =
+        |vk: u8| cfg.buttons.iter().any(|&(k, _)| k == vk) || cfg.focus_vks.contains(&vk);
     let then_mouse = |first: Vec<u8>, vk: u8| -> Vec<u8> {
         if mouse_claimed(vk) {
             first
@@ -1110,13 +1118,25 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         (C::Down, keys(DOWN)),
         (C::Left, keys(LEFT)),
         (C::Right, keys(RIGHT)),
-        (C::LeftShoulder, then_mouse(keys(LEFT_SHOULDER), VK_XBUTTON1)),
-        (C::RightShoulder, then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2)),
+        (
+            C::LeftShoulder,
+            then_mouse(keys(LEFT_SHOULDER), VK_XBUTTON1),
+        ),
+        (
+            C::RightShoulder,
+            then_mouse(keys(RIGHT_SHOULDER), VK_XBUTTON2),
+        ),
         (C::LeftStick, keys(LEFT_STICK)),
         (C::RightStick, then_mouse(keys(RIGHT_STICK), VK_MBUTTON)),
         // The mouse buttons are the triggers first (`mnk_pad`): aim and shoot.
-        (C::LeftTrigger, then(vec![VK_RBUTTON], &[cfg.left_trigger_vk])),
-        (C::RightTrigger, then(vec![VK_LBUTTON], &[cfg.right_trigger_vk])),
+        (
+            C::LeftTrigger,
+            then(vec![VK_RBUTTON], &[cfg.left_trigger_vk]),
+        ),
+        (
+            C::RightTrigger,
+            then(vec![VK_LBUTTON], &[cfg.right_trigger_vk]),
+        ),
         (C::LeftStickUp, one(cfg.move_up)),
         (C::LeftStickDown, one(cfg.move_down)),
         (C::LeftStickLeft, one(cfg.move_left)),
@@ -1206,11 +1226,22 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) {
         if capture {
             let mut rc = RECT::default();
             if GetClientRect(hwnd, &mut rc) != 0 {
-                let mut tl = windows_sys::Win32::Foundation::POINT { x: rc.left, y: rc.top };
-                let mut br = windows_sys::Win32::Foundation::POINT { x: rc.right, y: rc.bottom };
+                let mut tl = windows_sys::Win32::Foundation::POINT {
+                    x: rc.left,
+                    y: rc.top,
+                };
+                let mut br = windows_sys::Win32::Foundation::POINT {
+                    x: rc.right,
+                    y: rc.bottom,
+                };
                 ClientToScreen(hwnd, &mut tl);
                 ClientToScreen(hwnd, &mut br);
-                let clip = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+                let clip = RECT {
+                    left: tl.x,
+                    top: tl.y,
+                    right: br.x,
+                    bottom: br.y,
+                };
                 ClipCursor(&clip);
             }
             while ShowCursor(0) >= 0 {}
@@ -1237,6 +1268,46 @@ pub fn handle_window_message(
         GetRawInputData, HRAWINPUT, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEMOUSE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+    // The settings menu takes the mouse while it is open: the cursor shows,
+    // moving picks a row, a click acts, the wheel scrolls.
+    if crate::settings::is_open() && !REBIND_CAPTURING.load(Ordering::Relaxed) {
+        let kind = match message {
+            wm::WM_MOUSEMOVE => Some(0),
+            wm::WM_LBUTTONDOWN => Some(1),
+            wm::WM_MOUSEWHEEL => Some(if ((wparam >> 16) as u16 as i16) > 0 {
+                2
+            } else {
+                3
+            }),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if CAPTURED.load(Ordering::Relaxed) {
+                set_capture(hwnd, false);
+            }
+            let mut rc = windows_sys::Win32::Foundation::RECT::default();
+            // SAFETY: the window's own handle and a rectangle of ours.
+            let got = unsafe { wm::GetClientRect(hwnd, &mut rc) } != 0;
+            let (w, h) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+            if got && w > 0.0 && h > 0.0 {
+                let (mut px, mut py) = (
+                    (lparam & 0xFFFF) as u16 as i16 as i32,
+                    ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
+                );
+                if message == wm::WM_MOUSEWHEEL {
+                    // The wheel's point is on the screen.
+                    let mut pt = windows_sys::Win32::Foundation::POINT { x: px, y: py };
+                    // SAFETY: as above.
+                    unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) };
+                    (px, py) = (pt.x, pt.y);
+                }
+                if crate::settings::menu_mouse(kind, px as f32 / w, py as f32 / h) {
+                    return true;
+                }
+            }
+        }
+    }
 
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
@@ -1382,21 +1453,27 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
+            // F2 (the menu) releases mouse capture cleanly; F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x79 /* VK_F10 */ {
+            if wparam == 0x71
+            /* VK_F2 */
+            {
                 set_capture(hwnd, false);
             } else if !is_repeat
                 && !crate::settings::is_open()
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x74
+                /* VK_F5 */
+                {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
-                } else if wparam == 0x75 /* VK_F6 */ {
+                } else if wparam == 0x75
+                /* VK_F6 */
+                {
                     let next = !CAPTURED.load(Ordering::Relaxed);
                     set_capture(hwnd, next);
                     return true;
@@ -1407,11 +1484,15 @@ pub fn handle_window_message(
                     let _ = set_vehicle_auto_center_mode(next);
                     return true;
                 } else if CAPTURED.load(Ordering::Relaxed) {
-                    if wparam == 0xDB /* '[' */ {
+                    if wparam == 0xDB
+                    /* '[' */
+                    {
                         let next = adjust_sensitivity(1.0 / 1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity decreased");
                         return true;
-                    } else if wparam == 0xDD /* ']' */ {
+                    } else if wparam == 0xDD
+                    /* ']' */
+                    {
                         let next = adjust_sensitivity(1.15);
                         tracing::info!(sensitivity = next, "mouse sensitivity increased");
                         return true;
@@ -1541,7 +1622,11 @@ static FORCE_ON_FOOT_MODE: AtomicBool = AtomicBool::new(false);
 
 fn normalize_unit_circle(x: f32, y: f32) -> (f32, f32) {
     let len = x.hypot(y);
-    if len > 1.0 { (x / len, y / len) } else { (x, y) }
+    if len > 1.0 {
+        (x / len, y / len)
+    } else {
+        (x, y)
+    }
 }
 
 fn eval_buttons(
@@ -1571,7 +1656,12 @@ fn eval_buttons(
         buttons |= A;
     }
 
-    if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
+    if cfg
+        .focus_vks
+        .iter()
+        .copied()
+        .any(|vk| bound_vk_held(keys, mb, vk))
+    {
         buttons |= LEFT_STICK | RIGHT_STICK;
     }
 
@@ -1606,13 +1696,7 @@ fn apply_driving_overrides(
     right_trigger: &mut f32,
     left_y: &mut f32,
 ) {
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
+    let on = |vk: u8| -> f32 { if key_held(keys, vk) { 1.0 } else { 0.0 } };
     // Move up / down are gas / brake, Shift / Ctrl lean, and the handbrake key
     // sends A (in `eval_buttons`). In normal driving, LMB fires RB without RMB
     // strobing the LB wheel; in Cinematic Camera, RMB / LMB stay LT / RT so
@@ -1633,13 +1717,7 @@ fn apply_driving_overrides(
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
-    let on = |vk: u8| -> f32 {
-        if key_held(keys, vk) {
-            1.0
-        } else {
-            0.0
-        }
-    };
+    let on = |vk: u8| -> f32 { if key_held(keys, vk) { 1.0 } else { 0.0 } };
 
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
@@ -1785,8 +1863,14 @@ mod tests {
         // Host reports VK_LSHIFT (0xA0), VK_RCONTROL (0xA3), VK_LMENU (0xA4)
         let keys = [ks(0xA0), ks(0xA3), ks(0xA4)];
         assert!(key_held(&keys, 0x10), "generic SHIFT must match VK_LSHIFT");
-        assert!(key_held(&keys, 0xA0), "explicit LSHIFT must match VK_LSHIFT");
-        assert!(!key_held(&keys, 0xA1), "explicit RSHIFT must not match VK_LSHIFT");
+        assert!(
+            key_held(&keys, 0xA0),
+            "explicit LSHIFT must match VK_LSHIFT"
+        );
+        assert!(
+            !key_held(&keys, 0xA1),
+            "explicit RSHIFT must not match VK_LSHIFT"
+        );
         assert!(key_held(&keys, 0x11), "generic CTRL must match VK_RCONTROL");
         assert!(key_held(&keys, 0x12), "generic ALT must match VK_LMENU");
     }
@@ -1881,7 +1965,11 @@ mod tests {
             0xBB, 0xBC, 0xBE, 0xBF, 0xBA, 0xDB, 0xDD, 0xDC, 0xC0, 0xDE,
         ] {
             let name = vk_name(vk);
-            assert_eq!(parse_vk(&name), Some(vk), "round-trip failed for {vk:#x} ({name})");
+            assert_eq!(
+                parse_vk(&name),
+                Some(vk),
+                "round-trip failed for {vk:#x} ({name})"
+            );
         }
     }
 
@@ -1912,14 +2000,26 @@ mod tests {
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(
+            eval_buttons(&def, &[ks(0x14)], 0, false, false, false),
+            LEFT_STICK | RIGHT_STICK
+        );
+        assert_eq!(
+            eval_buttons(&def, &[], MB_X1, false, false, false),
+            LEFT_SHOULDER
+        );
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(
+            eval_buttons(&b, &[], MB_X1, false, false, false),
+            LEFT_STICK | RIGHT_STICK
+        );
+        assert_eq!(
+            eval_buttons(&b, &[], MB_X2, false, false, false),
+            RIGHT_SHOULDER
+        );
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -1948,23 +2048,72 @@ mod tests {
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
         let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
-        assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
-        assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
+        assert_ne!(
+            buttons & A,
+            0,
+            "Space should press A handbrake while driving"
+        );
+        assert_eq!(
+            buttons & X,
+            0,
+            "Space must not also trigger on-foot X binding"
+        );
     }
 
     #[test]
     fn driving_rmb_does_not_strobe_lb_while_lmb_fires_rb() {
         let cfg = default_bindings();
         let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 1.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_RIGHT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
-        assert_eq!(buttons & LEFT_SHOULDER, 0, "RMB must not press LB while driving");
-        assert_eq!(lt, 0.0, "RMB must not apply brake trigger in keyboard driving");
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_RIGHT,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_eq!(
+            buttons & LEFT_SHOULDER,
+            0,
+            "RMB must not press LB while driving"
+        );
+        assert_eq!(
+            lt, 0.0,
+            "RMB must not apply brake trigger in keyboard driving"
+        );
 
-        apply_driving_overrides(&cfg, &[], MB_LEFT, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
-        assert_ne!(buttons & RIGHT_SHOULDER, 0, "LMB should press RB while driving");
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
+        assert_ne!(
+            buttons & RIGHT_SHOULDER,
+            0,
+            "LMB should press RB while driving"
+        );
 
         let mut wheel_buttons = 0u32;
-        apply_driving_overrides(&cfg, &[], MB_LEFT, true, false, &mut wheel_buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT,
+            true,
+            false,
+            &mut wheel_buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
         assert_eq!(
             wheel_buttons & RIGHT_SHOULDER,
             0,
@@ -1973,7 +2122,17 @@ mod tests {
 
         // In Cinematic Camera, RMB / LMB stay LT / RT for Auto Drive speed controls.
         let (mut cin_buttons, mut cin_lt, mut cin_rt, mut cin_ly) = (0u32, 1.0, 1.0, 0.0);
-        apply_driving_overrides(&cfg, &[], MB_LEFT | MB_RIGHT, false, true, &mut cin_buttons, &mut cin_lt, &mut cin_rt, &mut cin_ly);
+        apply_driving_overrides(
+            &cfg,
+            &[],
+            MB_LEFT | MB_RIGHT,
+            false,
+            true,
+            &mut cin_buttons,
+            &mut cin_lt,
+            &mut cin_rt,
+            &mut cin_ly,
+        );
         assert_eq!((cin_buttons, cin_lt, cin_rt), (0, 1.0, 1.0));
     }
 
@@ -1983,9 +2142,23 @@ mod tests {
         let keys = [ks(b'W'), ks(0xA0)];
         let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
-        apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+        apply_driving_overrides(
+            &cfg,
+            &keys,
+            0,
+            false,
+            false,
+            &mut buttons,
+            &mut lt,
+            &mut rt,
+            &mut ly,
+        );
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
-        assert_eq!(buttons & A, 0, "Shift lean should suppress on-foot A binding");
+        assert_eq!(
+            buttons & A,
+            0,
+            "Shift lean should suppress on-foot A binding"
+        );
     }
 
     #[test]
@@ -1999,13 +2172,19 @@ mod tests {
         assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        assert_eq!(
+            eval_buttons(&cfg, &space_and_g, 0, true, false, false),
+            A | X
+        );
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
         assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(
+            eval_buttons(&mb_cfg, &[], MB_X1, false, false, false),
+            LEFT_SHOULDER
+        );
         assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
     }
 
