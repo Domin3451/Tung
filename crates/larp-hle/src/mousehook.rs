@@ -144,10 +144,12 @@ pub fn add_motion(dx: i32, dy: i32) {
     }
 }
 
-/// Drops motion not yet given to the camera (the mouse was let go).
+/// Drops pending counts and the last hand-out (capture or input mode changed).
 pub fn clear_motion() {
+    let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
     CAM_DX.store(0, Ordering::Relaxed);
     CAM_DY.store(0, Ordering::Relaxed);
+    *latch = (0, 0, 0, 0);
 }
 
 /// Whether the mouse turns the camera directly now: the hook is in, the
@@ -164,10 +166,9 @@ pub fn camera_live() -> bool {
 /// The motion since the last hand-out; repeated for the second camera that
 /// asks within [`BLEND_US`]. Motion gathered while the camera was not asked
 /// for (menus, the map) is dropped, so the view does not jump afterwards.
-fn take_motion(block: usize) -> (i32, i32) {
-    let now = now_us();
-    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
+fn take_motion(block: usize, now: u64) -> (i32, i32) {
     let mut latch = BLEND_LATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let last = LAST_LOOK_US.swap(now, Ordering::Relaxed);
     let (last_block, last_us, last_dx, last_dy) = *latch;
     if block != last_block && last_block != 0 && now.saturating_sub(last_us) < BLEND_US {
         return (last_dx, last_dy);
@@ -206,7 +207,7 @@ unsafe extern "C" fn look_returned(_rax: u64, slot: *mut u64) {
         clear_motion();
         return;
     }
-    let (dx, dy) = take_motion(block as usize);
+    let (dx, dy) = take_motion(block as usize, now_us());
     if dx == 0 && dy == 0 {
         return;
     }
@@ -361,5 +362,24 @@ pub unsafe fn install(base: usize) {
             BASE.store(0, Ordering::Release);
             tracing::warn!(error = %e, "mouse camera: hook not placed; the mouse stays on the right stick");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clearing_motion_invalidates_the_second_cameras_blend() {
+        LAST_LOOK_US.store(1, Ordering::Relaxed);
+        CAM_DX.store(50, Ordering::Relaxed);
+        CAM_DY.store(-12, Ordering::Relaxed);
+        assert_eq!(take_motion(1, 100), (50, -12));
+        assert_eq!(take_motion(2, 101), (50, -12));
+        clear_motion();
+
+        assert_eq!(take_motion(2, 102), (0, 0));
+        CAM_DX.store(3, Ordering::Relaxed);
+        assert_eq!(take_motion(2, 103), (3, 0));
     }
 }
