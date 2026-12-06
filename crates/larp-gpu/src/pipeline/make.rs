@@ -1228,6 +1228,22 @@ fn next() -> Arc<Pending> {
     }
 }
 
+/// Caps the automatically chosen worker count on small-RAM PCs: each worker
+/// runs a host compile in-process, and a dozen in flight can take many GiB
+/// between them, which on a 16 GiB machine ends the first-run pipeline
+/// preload with the whole PC out of memory (issue #520). An explicit
+/// `LARP_PRELOAD_THREADS` still wins; only the default is capped here.
+fn workers_for_ram(workers: usize, total_ram: Option<u64>) -> usize {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let cap = match total_ram {
+        Some(ram) if ram <= 8 * GIB => 2,
+        Some(ram) if ram <= 16 * GIB => 4,
+        Some(ram) if ram <= 32 * GIB => 8,
+        _ => usize::MAX,
+    };
+    workers.min(cap)
+}
+
 /// How many workers make pipelines: three quarters of the logical
 /// processors, 2 to 24. A worker is busy for the whole of a compile (the
 /// driver's compiler runs on the calling thread), and the whole set is
@@ -1245,7 +1261,7 @@ fn worker_count() -> usize {
     let env_val = std::env::var("LARP_PRELOAD_THREADS")
         .or_else(|_| std::env::var("LARP_PRELOAD_CPU"))
         .ok();
-    let workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    let mut workers = match env_val.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref() {
         Some("low") => (logical / 4).max(1),
         Some("medium" | "med") => (logical / 2).max(2),
         Some("high") => (logical * 3 / 4).clamp(2, 24),
@@ -1253,6 +1269,9 @@ fn worker_count() -> usize {
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)).unwrap_or((logical * 3 / 4).clamp(2, 24)),
         None => (logical * 3 / 4).clamp(2, 24),
     };
+    if env_val.is_none() {
+        workers = workers_for_ram(workers, crate::host::total_physical_ram());
+    }
     tracing::info!(workers, "host pipeline workers: started");
     workers
 }
@@ -1423,5 +1442,16 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn workers_for_ram_caps_small_memory_pcs() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(workers_for_ram(12, Some(8 * GIB)), 2);
+        assert_eq!(workers_for_ram(12, Some(16 * GIB)), 4);
+        assert_eq!(workers_for_ram(12, Some(32 * GIB)), 8);
+        assert_eq!(workers_for_ram(12, Some(64 * GIB)), 12);
+        assert_eq!(workers_for_ram(12, None), 12);
+        assert_eq!(workers_for_ram(2, Some(8 * GIB)), 2);
     }
 }
