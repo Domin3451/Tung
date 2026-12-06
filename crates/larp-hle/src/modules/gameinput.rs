@@ -36,6 +36,17 @@ pub fn playstation_pad_present() -> bool {
     playstation::present()
 }
 
+/// Before the process ends: stops the motors of native PlayStation pads,
+/// which would otherwise run on until the pad is switched off (an XInput
+/// pad stops on its own when the process goes). Their readers send it with
+/// their next report, so this waits briefly when one was rumbling.
+pub fn stop_rumble_before_exit() {
+    #[cfg(windows)]
+    if playstation::stop_rumble() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Whether an XInput pad (an Xbox pad, or one a remapper shows as one) is in
 /// any of the four slots right now. Asked once at start for the prompt style:
 /// an empty slot can take up to ~67 ms to answer.
