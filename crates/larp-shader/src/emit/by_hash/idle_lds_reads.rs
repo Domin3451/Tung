@@ -46,4 +46,7 @@
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
+    0x5dc3b25986622949, // CS_TV_Tiled
+    0x5c6224a6bc3a4066, // CS_AlphaTransmissionDepthTileGenerationMip1
+    0x9bdd33d77fb8ca0f, // CS_AlphaTransmissionDepthTileGenerationMip25
 ]
