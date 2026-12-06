@@ -216,12 +216,15 @@ fn main() -> Result<()> {
             card_budget,
             title_args,
         } => {
+            // Before anything that can pull a mod in (see `host_name::apply`):
+            // the menu's start options below query NVIDIA's driver library,
+            // and that library loads the `winmm.dll` proxy beside larp.exe,
+            // whose `DllMain` reads the host's name then.
+            let host = execute.then(host_name::apply);
             // The start options chosen in the settings menu, where the
             // environment and the command line leave them.
             let (stream_budget, card_budget) = run::menu_choices(&exe, stream_budget, card_budget);
-            if execute {
-                // Before anything that can pull a mod in (see `host_name::apply`).
-                let host = host_name::apply();
+            if let Some(host) = host {
                 advisor::check();
                 mods::load_all(host);
             }
