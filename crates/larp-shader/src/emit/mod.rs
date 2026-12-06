@@ -211,7 +211,10 @@ fn windows_switch(name: &str) -> bool {
 /// already does, instead of returning from the program at the latch. That return inside each
 /// loop made AMD's compiler keep the values of the whole program live through its loops
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
-/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
+/// then goes on after the loop (a pixel lane is no longer discarded there), and from then on
+/// every such loop it runs leaves at its next latch: otherwise a stuck inner loop starts over
+/// on each pass of the loop around it and runs to its limit again (the limits multiply, a
+/// likely cause of a GPU hang seen with the switch on). On by default on
 /// Windows (measured on an RX 7900 XT), off under Wine (never measured under vkd3d-proton);
 /// `0` / `1` say otherwise. Part of the translation: the shader cache keys on it
 /// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
