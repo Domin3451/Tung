@@ -94,6 +94,16 @@
 //! submitted. A chunk mapped again holds anything: every taker writes its bytes before anything
 //! reads them (a build, a structure copy, the passes that write a copy of positions or an
 //! instance array).
+//!
+//! **`LARP_RT=off`** ([`off`], read once; `hardware`, the default, is the above; F1's RAYS
+//! row, ported from Darner's larp-gpu/src/host/menu.rs RT item): every ray the title traces
+//! misses, and no structure is built. [`Ready`] is made as above (the empty top level, and a
+//! pool of 1 MiB that nothing fills), the prebuild is still the host's (sizes only: a query,
+//! no work on the card), so the title's sizes, memory and calls are what they are with ray
+//! tracing on; its build, rehydrate and copy calls record nothing, so no structure is ever
+//! mapped and every structure view and heap slot is bound our empty top level ([`structure`],
+//! [`show`]), never a title address. A build's compacted-size asks are answered [`OFF_SIZE`]
+//! ([`answer_off`]), not left to whatever bytes the title's slot holds.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,6 +123,9 @@ use crate::sparse::{Class, Span, Sparse};
 /// default [`POOL_MB`]. The triangles alive are not known before a run counts them; the report
 /// says the pool's most used.
 fn pool_bytes() -> u64 {
+    if off() {
+        return 1 << 20;
+    }
     let mb = std::env::var("LARP_RT_POSITIONS_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -191,6 +204,72 @@ unsafe impl Sync for Ready {}
 
 static READY: OnceLock<Option<Ready>> = OnceLock::new();
 
+/// `LARP_RT=off` (read once, at the first ask): every ray misses, nothing is built (the
+/// module's docs). `hardware`, unset or empty: host ray tracing as the card allows; anything
+/// else is said once and taken as `hardware`.
+pub(crate) fn off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| {
+        let v = std::env::var("LARP_RT").unwrap_or_default();
+        match v.trim().to_ascii_lowercase().as_str() {
+            "off" => {
+                tracing::info!(
+                    "host ray tracing: off (LARP_RT=off): no structure is built, every ray the title traces misses"
+                );
+                true
+            }
+            "" | "hardware" => false,
+            other => {
+                tracing::warn!(value = other, "host ray tracing: LARP_RT is off or hardware; taken as hardware");
+                false
+            }
+        }
+    })
+}
+
+/// The compacted size the title is told for each structure it asks one of while [`off`]:
+/// D3D12's alignment of a structure, so the range the title allocates for the compacted
+/// copy (which records nothing) is the smallest it hands out, never 0 or stale bytes.
+const OFF_SIZE: u64 = 256;
+
+/// The post-build slots of the title's staging buffer answered [`OFF_SIZE`] while [`off`]: the
+/// title's copy of one into its readback buffer is answered the same ([`size_copied`]).
+static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// While [`off`], the title's build call on `list` with `count` descriptions at `descs`:
+/// nothing is recorded, and each compacted-size ask ([`post_asks`]) of memory the card owns is
+/// answered [`OFF_SIZE`] after the list has run, as [`give_sizes`] answers it. One elsewhere
+/// is counted and not answered, as there.
+fn answer_off(list: usize, count: u32, descs: *const u8) {
+    let asks: Vec<u64> = (0..u64::from(count.min(4096)))
+        .map(|i| descs as u64 + i * 80)
+        .filter(|&d| read::<u64>(d).is_some_and(|a| a != 0))
+        .flat_map(post_asks)
+        .collect();
+    if asks.is_empty() {
+        return;
+    }
+    let done = crate::list::with_recording(list as crate::object::This, |l, _| {
+        for &dest in &asks {
+            if crate::pieces::holds(dest, 8) {
+                crate::pieces::refused(crate::pieces::Refused::PostBuild, dest, 8);
+                continue;
+            }
+            if !crate::regions::owned(dest as usize, 8) {
+                C[C_POST_NO_COPY].fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            crate::bufobj::destination(dest as usize, 8);
+            l.defer_write(dest as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
+            OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(dest);
+            C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    if done.is_none() {
+        C[C_NO_LIST].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -247,7 +326,11 @@ fn make_ready() -> Option<Ready> {
         );
         return None;
     };
-    tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    if off() {
+        tracing::info!("host ray tracing: off, only the empty top level is bound");
+    } else {
+        tracing::info!(mb = size >> 20, "host ray tracing: on, the triangles' positions are copied into a pool");
+    }
     let dwords = COUNTS_DWORDS;
     let (counts, data) = host.shared_buffer(crate::hostmem::Pool::RayTracing, u64::from(dwords) * 4)?;
     crate::host::name(&counts, || "host ray tracing counts".into());
@@ -915,6 +998,11 @@ static SLOTS: Mutex<BTreeMap<u64, (Arc<PostBuild>, usize)>> = Mutex::new(BTreeMa
 pub(crate) fn size_copied(l: &HostList, to: usize, from: usize, len: u64) -> bool {
     if len != 8 {
         return false;
+    }
+    if OFF_SLOTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(from as u64)) {
+        l.defer_write(to as *mut u8, crate::queue::Written::Value(OFF_SIZE), 8);
+        C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+        return true;
     }
     let Some((post, at)) = SLOTS.lock().unwrap_or_else(|e| e.into_inner()).get(&(from as u64)).cloned() else {
         return false;
@@ -2007,6 +2095,10 @@ struct Job {
 /// the scratch the title gave it ([`title_scratch`]).
 pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
+    if off() {
+        answer_off(list, count, descs);
+        return;
+    }
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
     // Every description's scratch address (+0x28): each build's range ends where the next of
@@ -2124,6 +2216,9 @@ fn post_asks(d: u64) -> Vec<u64> {
 /// bits of the dehydrated leaves against the geometries' flags ([`leaf_flags`]).
 pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const u64) {
     let Some(ready) = ready() else { return };
+    if off() {
+        return;
+    }
     C[C_CALL_REHYDRATES].fetch_add(1, Ordering::Relaxed);
     #[cfg(not(feature = "diagnostics"))]
     let _ = cpu;
@@ -2160,6 +2255,9 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
     let Some(ready) = ready() else { return };
+    if off() {
+        return;
+    }
     const COMPACT: u32 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT.0 as u32;
     C[C_CALL_COPIES].fetch_add(1, Ordering::Relaxed);
     if mode != COMPACT && mode != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE.0 as u32 {

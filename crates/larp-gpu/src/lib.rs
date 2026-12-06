@@ -131,6 +131,12 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
+/// `LARP_RT=off` (read once): every ray the title traces misses and no structure is
+/// built (`rt`'s docs); otherwise hardware ray tracing where the card has tier 1.1. For F1's
+/// RAYS row.
+pub fn rays_off() -> bool {
+    rt::off()
+}
 pub use output_mode::set_present_size;
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
