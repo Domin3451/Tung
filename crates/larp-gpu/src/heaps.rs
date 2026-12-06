@@ -245,7 +245,8 @@ fn put_back(kind: usize, heap: usize, mut at: u64, mut len: u64) {
         }
         h.free.insert(at, len);
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        let keep_one_spare = kind == Kind::Upload as usize && !other_empty();
+        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && !keep_one_spare {
             pool.heaps[heap].take()
         } else {
             None

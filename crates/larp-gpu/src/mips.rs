@@ -1583,6 +1583,8 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    /// Existing `first` levels indexed by `(path, index)` for O(1) coarser-mip deduplication.
+    by_content: HashMap<(u32, u32), Vec<u32>>,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1595,6 +1597,58 @@ struct Store {
 }
 
 impl Store {
+    fn insert_entry(&mut self, name: Name, stored: Stored) {
+        self.by_name.insert(name, stored);
+        let levels = self.by_content.entry((name.path, name.index)).or_default();
+        if !levels.contains(&name.first) {
+            levels.push(name.first);
+        }
+    }
+
+    fn remove_entry(&mut self, name: Name) -> Option<Stored> {
+        let removed = self.by_name.remove(&name)?;
+        if let Some(levels) = self.by_content.get_mut(&(name.path, name.index)) {
+            levels.retain(|&f| f != name.first);
+            if levels.is_empty() {
+                self.by_content.remove(&(name.path, name.index));
+            }
+        }
+        Some(removed)
+    }
+
+    fn has_finer(&self, name: Name) -> bool {
+        self.by_content
+            .get(&(name.path, name.index))
+            .is_some_and(|levels| levels.iter().any(|&f| f < name.first))
+    }
+
+    /// Drops older coarser kept entries (`entry.first > name.first`) for the same `(path, index)`
+    /// when a finer level set is inserted or kept.
+    fn drop_coarser_kept(&mut self, name: Name, frame: u64) {
+        let Some(levels) = self.by_content.get(&(name.path, name.index)) else {
+            return;
+        };
+        let coarser: Vec<Name> = levels
+            .iter()
+            .copied()
+            .filter(|&f| f > name.first)
+            .filter_map(|first| {
+                let candidate = Name { path: name.path, index: name.index, first };
+                self.by_name.get(&candidate).is_some_and(|s| s.users == 0).then_some(candidate)
+            })
+            .collect();
+        if !coarser.is_empty() {
+            self.prune_going(frame, crate::host::finished());
+        }
+        for c in coarser {
+            if let Some(s) = self.remove_entry(c) {
+                self.kept.remove(&s.since);
+                self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
+                self.going.push_back((crate::host::started(), frame, s.bytes));
+                add(SUPERSEDED, 1);
+            }
+        }
+    }
     /// The texture of `name` for a change of a handle of description `key`
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
@@ -1641,7 +1695,8 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.insert_entry(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
+        self.drop_coarser_kept(name, crate::frame::current());
         true
     }
 
@@ -1649,21 +1704,39 @@ impl Store {
     /// another texture shown in its place, a found change discarded). With
     /// none left it is kept, if the host made it; else it leaves the store.
     fn release(&mut self, name: Name, hosted: &Arc<Hosted>) {
-        let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
-        s.users = s.users.saturating_sub(1);
-        if s.users > 0 {
-            return;
-        }
-        let Some(bytes) = s.hosted.bytes() else {
-            self.by_name.remove(&name);
+        let bytes = {
+            let Some(s) = self.by_name.get_mut(&name).filter(|s| Arc::ptr_eq(&s.hosted, hosted)) else { return };
+            s.users = s.users.saturating_sub(1);
+            if s.users > 0 {
+                return;
+            }
+            s.hosted.bytes()
+        };
+        let Some(bytes) = bytes else {
+            self.remove_entry(name);
             return;
         };
+        let frame = crate::frame::current();
+        if self.has_finer(name) {
+            self.remove_entry(name);
+            self.prune_going(frame, crate::host::finished());
+            self.going.push_back((crate::host::started(), frame, bytes));
+            add(SUPERSEDED, 1);
+            return;
+        }
         self.tick += 1;
-        (s.since, s.bytes) = (self.tick, bytes);
+        if let Some(s) = self.by_name.get_mut(&name) {
+            (s.since, s.bytes) = (self.tick, bytes);
+        }
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
+        self.drop_coarser_kept(name, frame);
         self.trim();
+    }
+
+    fn prune_going(&mut self, frame: u64, finished: u64) {
+        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -1673,41 +1746,70 @@ impl Store {
     /// is kept. Looked at once a frame, at the first call of it: a frame
     /// keeps tens of textures and sends tens of submissions.
     fn trim(&mut self) {
+        self.trim_with(
+            crate::frame::current(),
+            crate::host::finished(),
+            crate::host::started(),
+            crate::cardmem::figures(),
+            crate::texheap::bytes,
+        );
+    }
+
+    fn trim_with(
+        &mut self,
+        frame: u64,
+        finished: u64,
+        started: u64,
+        figures: Option<crate::cardmem::Figures>,
+        texheap_bytes: impl FnOnce() -> Option<[u64; 2]>,
+    ) {
         if self.kept.is_empty() {
+            if !self.going.is_empty() {
+                self.prune_going(frame, finished);
+            }
             return;
         }
-        let frame = crate::frame::current();
         if self.looked == frame {
             return;
         }
         self.looked = frame;
-        let Some(f) = crate::cardmem::figures() else {
+        // Prune retired `going` records up front so over-cap evictions or
+        // empty-cache early returns cannot accumulate aged entries forever.
+        self.prune_going(frame, finished);
+        let Some(f) = figures else {
             premise(KEPT_NO_BUDGET, || "the system reports no budget for the card's memory: nothing is kept".into());
-            while self.drop_oldest(frame).is_some() {}
+            while self.drop_oldest(frame, started).is_some() {}
             return;
         };
-        let finished = crate::host::finished();
-        self.going.retain(|&(started, at, _)| finished < started || frame < at + GOING_FRAMES);
+        let cap = (f.budget / 8).min(512 << 20);
+        while self.kept_bytes > cap {
+            if self.drop_oldest(frame, started).is_none() {
+                break;
+            }
+        }
+        if self.kept.is_empty() {
+            return;
+        }
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = (f.used + f.reserve()).saturating_sub(f.target());
         if asked == 0 {
             return;
         }
-        let Some([heaps, taken]) = crate::texheap::bytes() else { return };
+        let Some([heaps, taken]) = texheap_bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, started) else { break };
             free += bytes;
         }
     }
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, started: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
-        let s = self.by_name.remove(&name)?;
+        let s = self.remove_entry(name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        self.going.push_back((started, frame, s.bytes));
         add(DROPPED, 1);
         add(DROPPED_BYTES, s.bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
@@ -2719,5 +2821,75 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_kept(store: &mut Store, index: u32, bytes: u64) {
+        store.tick += 1;
+        let name = Name { path: 1, index, first: 0 };
+        store.insert_entry(
+            name,
+            Stored {
+                hosted: Hosted::for_test(),
+                key: [0; 14],
+                users: 0,
+                since: store.tick,
+                bytes,
+                hashes: None,
+            },
+        );
+        store.kept.insert(store.tick, name);
+        store.kept_bytes += bytes;
+    }
+
+    #[test]
+    fn repeated_over_cap_single_entry_evictions_prune_going() {
+        let mut store = Store::default();
+        // cap = (256 MiB / 8) = 32 MiB; each released entry is 64 MiB > cap.
+        let figures = crate::cardmem::Figures { budget: 256 << 20, system: 256 << 20, used: 0 };
+        let entry_bytes = 64 << 20;
+
+        for frame in 1..=20u64 {
+            push_kept(&mut store, frame as u32, entry_bytes);
+            store.trim_with(frame, frame, frame, Some(figures), || None);
+            assert!(store.kept.is_empty());
+            assert_eq!(store.kept_bytes, 0);
+            assert_eq!(
+                store.going.len(),
+                frame.min(GOING_FRAMES) as usize,
+                "frame {frame}: aged going records should be pruned when cap empties kept"
+            );
+        }
+
+        // An entry tied to an in-flight submission (started > finished) must stay
+        // in `going` past GOING_FRAMES until the submission completes, then prune
+        // even when `kept` stays empty.
+        push_kept(&mut store, 99, entry_bytes);
+        store.trim_with(25, 24, 25, Some(figures), || None);
+        assert!(store.kept.is_empty());
+        assert!(store.going.iter().any(|&(started, at, _)| started == 25 && at == 25));
+
+        store.trim_with(30, 24, 25, Some(figures), || None);
+        assert_eq!(store.going.len(), 1);
+        store.trim_with(30, 25, 25, Some(figures), || None);
+        assert!(store.going.is_empty());
+    }
+
+    #[test]
+    fn no_budget_evictions_still_prune_aged_going() {
+        let mut store = Store::default();
+        let entry_bytes = 64 << 20;
+
+        for frame in 1..=10u64 {
+            push_kept(&mut store, frame as u32, entry_bytes);
+            store.trim_with(frame, frame, frame, None, || None);
+            assert!(store.kept.is_empty());
+            assert_eq!(store.kept_bytes, 0);
+            assert_eq!(store.going.len(), frame.min(GOING_FRAMES) as usize);
+        }
     }
 }

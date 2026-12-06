@@ -63,9 +63,9 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_FEATURE_D3D12_OPTIONS, D3D12_FEATURE_DATA_D3D12_OPTIONS, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES, D3D12_HEAP_FLAG_NONE,
-    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER,
-    D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap,
-    ID3D12Resource,
+    D3D12_HEAP_FLAGS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
+    D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    D3D12_RESOURCE_HEAP_TIER_2, ID3D12Heap, ID3D12Resource,
 };
 
 const PAGE: usize = 64 << 10;
@@ -266,6 +266,36 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         return None;
     }
     Some((layout.heaps[place.heap].clone(), place.offset))
+}
+
+/// Drops layouts (and their `ID3D12Heap` references) from earlier pool placements or freed
+/// reservations once GPU submissions in flight have completed, instead of waiting for the next
+/// `place()`.
+pub(crate) fn reclaim_stale() {
+    let stale: Vec<Layout> = {
+        let mut g = state();
+        let Some(s) = g.as_mut() else { return };
+        if s.layouts.is_empty() && s.refused.is_empty() {
+            return;
+        }
+        let placement = crate::regions::pool_placements();
+        let live = crate::regions::pool_ranges();
+        s.refused.retain(|r| r.2 == placement && live.contains(&(r.0, r.1)));
+        let mut keep = Vec::with_capacity(s.layouts.len());
+        let mut stale = Vec::new();
+        for l in s.layouts.drain(..) {
+            if l.placement == placement && live.contains(&l.range) {
+                keep.push(l);
+            } else {
+                stale.push(l);
+            }
+        }
+        s.layouts = keep;
+        stale
+    };
+    if !stale.is_empty() {
+        crate::host::retire(stale);
+    }
 }
 
 enum Why {

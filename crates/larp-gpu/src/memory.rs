@@ -466,6 +466,7 @@ impl Memory {
         }
         self.by_shadow.remove(&c.key());
         self.free.push(n as u32);
+        self.handed += 1;
         GIVEN_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Some(c)
     }
@@ -789,9 +790,132 @@ pub(crate) fn ready(
     Some(Ready { directory: m.directory.2, faults: m.faults.2, base })
 }
 
+/// Minimum idle frames before live (still-referenced) directory copies may be
+/// swept under slot or VRAM pressure (~30s at 60 FPS / 60s at 30 FPS).
+const SWEEP_IDLE_FRAMES: u64 = 1800;
+/// Slot watermark (75% of [`COPIES`] = 767) above which idle live copies start
+/// draining before slot exhaustion.
+const SWEEP_SLOT_WATERMARK: usize = (COPIES as usize * 3) / 4;
+/// Minimum active copies preserved even under VRAM pressure so RTGI/ScreenProbes
+/// working-set buffers accessed via GPU pointers are not churned.
+const SWEEP_VRAM_MIN_LIVE: usize = 256;
+/// Maximum live copies evicted in one periodic sweep.
+const MAX_EVICT_PER_SWEEP: usize = 16;
+
+struct SweepCandidate {
+    slot: usize,
+    orphaned: bool,
+    last_used: u64,
+}
+
+fn select_sweep_evictions(candidates: &[SweepCandidate], now: u64, vram_over_target: bool) -> Vec<usize> {
+    let mut evict = Vec::new();
+    for c in candidates {
+        if c.orphaned && c.last_used.saturating_add(IDLE_FRAMES) <= now {
+            evict.push(c.slot);
+        }
+    }
+    let live_after_orphans = candidates.iter().filter(|c| !c.orphaned).count();
+    let target_live = if live_after_orphans >= SWEEP_SLOT_WATERMARK {
+        Some(if vram_over_target {
+            SWEEP_VRAM_MIN_LIVE
+        } else {
+            SWEEP_SLOT_WATERMARK - 1
+        })
+    } else if vram_over_target && live_after_orphans > SWEEP_VRAM_MIN_LIVE {
+        Some(SWEEP_VRAM_MIN_LIVE)
+    } else {
+        None
+    };
+    let Some(target) = target_live else {
+        return evict;
+    };
+    let mut live_idle: Vec<(u64, usize)> = candidates
+        .iter()
+        .filter(|c| !c.orphaned && c.last_used.saturating_add(SWEEP_IDLE_FRAMES) <= now)
+        .map(|c| (c.last_used, c.slot))
+        .collect();
+    live_idle.sort_unstable();
+    let limit = live_after_orphans.saturating_sub(target).min(MAX_EVICT_PER_SWEEP);
+    evict.extend(live_idle.into_iter().take(limit).map(|(_, slot)| slot));
+    evict
+}
+
+/// Evicts orphaned copies whose backing shadow was already dropped, plus long-idle
+/// live copies only under slot ([`SWEEP_SLOT_WATERMARK`]) or VRAM pressure, so active
+/// GPU-pointer working sets (RTGI / ScreenProbes) are never churned mid-convergence.
+pub(crate) fn sweep_idle() {
+    let vram_over_target = crate::cardmem::figures().is_some_and(|f| f.used > f.target());
+    // Declared before the table's guard so shadows retire after the lock drops.
+    let mut let_go = LetGo(Vec::new());
+    let mut guard = memory();
+    let Some(m) = guard.as_mut() else {
+        return;
+    };
+    let now = crate::frame::current();
+    m.now = now;
+    let candidates: Vec<SweepCandidate> = m
+        .copies
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, c)| {
+            c.as_ref().map(|c| SweepCandidate {
+                slot,
+                orphaned: Arc::strong_count(&c.shadow) == 1,
+                last_used: c.used.get(),
+            })
+        })
+        .collect();
+    for slot in select_sweep_evictions(&candidates, now, vram_over_target) {
+        if let Some(c) = m.take_back(slot) {
+            let_go.0.push(c.shadow);
+        }
+    }
+    if !let_go.0.is_empty() {
+        m.handed += 1;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_load_evicts_only_orphaned_copies() {
+        let now = 5000;
+        let candidates = [
+            SweepCandidate { slot: 0, orphaned: false, last_used: 0 },
+            SweepCandidate { slot: 1, orphaned: false, last_used: now - 10 },
+            SweepCandidate { slot: 2, orphaned: true, last_used: now - IDLE_FRAMES },
+            SweepCandidate { slot: 3, orphaned: true, last_used: now - (IDLE_FRAMES - 1) },
+        ];
+        assert_eq!(select_sweep_evictions(&candidates, now, false), vec![2]);
+    }
+
+    #[test]
+    fn vram_pressure_preserves_minimum_live_working_set() {
+        let now = 10_000;
+        let candidates: Vec<SweepCandidate> = (0..SWEEP_VRAM_MIN_LIVE)
+            .map(|slot| SweepCandidate { slot, orphaned: false, last_used: 1 })
+            .collect();
+        assert!(select_sweep_evictions(&candidates, now, true).is_empty());
+    }
+
+    #[test]
+    fn pressure_evicts_oldest_above_idle_threshold_with_per_sweep_cap() {
+        let now = 20_000;
+        let mut candidates: Vec<SweepCandidate> = (0..SWEEP_SLOT_WATERMARK + 5)
+            .map(|slot| SweepCandidate { slot, orphaned: false, last_used: now - SWEEP_IDLE_FRAMES - 100 + slot as u64 })
+            .collect();
+        // Slot 0..=MAX_EVICT_PER_SWEEP are oldest and above 1800 idle frames; make the very last slot too recent.
+        let recent_slot = SWEEP_SLOT_WATERMARK;
+        candidates[recent_slot].last_used = now - 100;
+        let evicted = select_sweep_evictions(&candidates, now, false);
+        assert_eq!(evicted, (0..6).collect::<Vec<_>>());
+
+        let capped = select_sweep_evictions(&candidates, now, true);
+        assert_eq!(capped, (0..MAX_EVICT_PER_SWEEP).collect::<Vec<_>>());
+    }
 
     /// A numbered copy another holder still has (the table that hands it
     /// out, a list that reads it) keeps its number however long ago it was
