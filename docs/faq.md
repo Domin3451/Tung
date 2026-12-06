@@ -69,3 +69,8 @@ Two possibilities:
 - The original `src.zip` (`commit 1c2a608`, `GPL-3.0-or-later`) was published by CNF in Fluxer announcements.
 - The [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch is the **exact, unmodified** source archive.
 - Every single line added in our Enhanced Fork (`main`) is public and auditable via GitHub commit diffs. If you never run prebuilt `.exe` binaries from the internet (good security practice!), simply install Rust + Visual Studio C++ Build Tools + Windows SDK and run `cargo build --release -p larp` yourself.
+
+---
+
+### 9. Why does one key trigger two actions (for example, Space both jumps and confirms)?
+`controls.ini` bindings are independent, not context-sensitive overrides. If the same physical key is assigned to multiple actions, every matching Xbox button is sent while that key is held. In the reported configuration, `sprint = SPACE` and `confirm = SPACE` both send **A**, while `jump = SPACE` sends **X**; together, Space sends **A + X**. Give actions that should remain separate different keys (for example, `sprint = SHIFT`, `confirm = ENTER`, and `jump = SPACE`). See [Controls & Input](controls-and-input.md) for the default layout and custom binding instructions.
