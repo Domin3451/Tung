@@ -441,6 +441,26 @@ fn log_version(sl: &Sl, feature: u32, name: &str) {
     }
 }
 
+/// The device was made on another card than the one Streamline was checked
+/// on (`crate::adapter::make_with_fallback`): Streamline stays out, and the
+/// menu says why.
+pub(crate) fn device_moved() {
+    if SUPPORTED.swap(false, AcqRel) {
+        let why = "the device was made on another card than Streamline was checked on".to_owned();
+        tracing::warn!("Streamline frame generation: {why}; larp's own present stays");
+        let _ = WHY_NOT.set(why);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn device_on_another_card_turns_streamline_off() {
+    SUPPORTED.store(true, Release);
+    device_moved();
+    assert!(!SUPPORTED.load(Acquire));
+    assert!(WHY_NOT.get().is_some_and(|why| why.contains("another card")));
+}
+
 /// The host device is made: it is handed to Streamline, and the direct
 /// queue is made through Streamline's device proxy. The native queue behind
 /// that proxy is returned for the host's own submissions (the swap chain is

@@ -14,10 +14,11 @@
 //!   chose, as before.
 //! - With one hardware card, nothing changes: DXGI's first card.
 //! - With several, the first of DXGI's high-performance order, when DXGI's
-//!   first card looks integrated (less than half its dedicated memory); two
-//!   dedicated cards keep DXGI's first.
+//!   first card is integrated (DXCore's `IsIntegrated`; without it, less
+//!   than half the dedicated memory); two dedicated cards keep DXGI's first.
 //! - A picked card that cannot make the device the layer needs is left for
-//!   DXGI's first card, as before ([`make_with_fallback`]).
+//!   DXGI's first card, as before ([`make_with_fallback`]); Streamline,
+//!   checked on the picked card, then stays out.
 //!
 //! Under Wine, nothing changes: the translation layer below picks the card.
 
@@ -36,6 +37,9 @@ pub(crate) struct Listed {
     pub(crate) dedicated: u64,
     /// The software rasterizer (or a remote adapter): never picked.
     pub(crate) software: bool,
+    /// DXCore's `IsIntegrated` for the card; `None` where DXCore does not
+    /// say (older Windows).
+    pub(crate) integrated: Option<bool>,
 }
 
 /// Where the device is made.
@@ -60,8 +64,8 @@ pub(crate) enum Why {
     HighPerformance,
     /// DXGI gave no high-performance order (no `IDXGIFactory6`).
     NoOrder,
-    /// DXGI's first card does not look integrated: it has at least half the
-    /// dedicated memory of the high-performance one (two dedicated cards).
+    /// DXGI's first card is not integrated (DXCore; without it: at least half
+    /// the dedicated memory of the high-performance one): two dedicated cards.
     FirstLooksDedicated,
 }
 
@@ -113,32 +117,57 @@ pub(crate) fn automatic(
     }
 }
 
-/// Whether `first` looks integrated beside `faster`: less than half its
-/// dedicated memory (an integrated GPU has none of its own, or a carve-out of
-/// main memory far below a dedicated card's), or a software adapter.
+/// Whether `first` is integrated (or a software adapter), beside `faster`:
+/// as DXCore says (`IsIntegrated`), else when it has less than half the
+/// dedicated memory of `faster` (an integrated GPU has none of its own, or a
+/// carve-out of main memory; a large carve-out is only told by DXCore).
 fn looks_integrated_beside(first: &Listed, faster: &Listed) -> bool {
-    first.software || first.dedicated.saturating_mul(2) < faster.dedicated
+    first.software
+        || first
+            .integrated
+            .unwrap_or_else(|| first.dedicated.saturating_mul(2) < faster.dedicated)
+}
+
+/// A picked card, as [`make_with_fallback`] takes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Picked<A> {
+    pub(crate) card: A,
+    /// It is DXGI's first card (what no adapter gives too).
+    pub(crate) first: bool,
+    /// `LARP_ADAPTER` named it.
+    pub(crate) asked: bool,
 }
 
 /// Makes the device with `make` on the picked card (`Some`), and when that
 /// fails, on DXGI's first card (`None`), as before the pick: a picked card
 /// that cannot run the layer (an older dedicated card without enhanced
 /// barriers, a card its driver stopped) must not keep larp from starting
-/// where it started before. True with the result: it fell back.
+/// where it started before. A picked card that is DXGI's first is not tried
+/// twice. True with the result: it fell back.
 pub(crate) fn make_with_fallback<A, T, E: std::fmt::Display>(
-    picked: Option<A>,
+    picked: Option<Picked<A>>,
     mut make: impl FnMut(Option<&A>) -> Result<T, E>,
 ) -> Result<(T, bool), E> {
     let Some(picked) = picked else {
         return make(None).map(|made| (made, false));
     };
-    match make(Some(&picked)) {
+    match make(Some(&picked.card)) {
         Ok(made) => Ok((made, false)),
+        Err(error) if picked.first => Err(error),
         Err(error) => {
-            tracing::warn!(
-                %error,
-                "host adapter: the picked card cannot run the layer; DXGI's first card is used"
-            );
+            if picked.asked {
+                tracing::warn!(
+                    %error,
+                    "host adapter: the card LARP_ADAPTER names cannot run the layer; \
+                     DXGI's first card is tried instead"
+                );
+            } else {
+                tracing::warn!(
+                    %error,
+                    "host adapter: the picked card cannot run the layer; DXGI's first card is \
+                     tried instead (set LARP_ADAPTER to choose another)"
+                );
+            }
             make(None).map(|made| (made, true))
         }
     }
@@ -158,25 +187,30 @@ pub(crate) fn names_a_preference(value: &str) -> bool {
     })
 }
 
-/// The picked card's LUID; `None`: DXGI's first card (no adapter given).
-/// Decided once, on first use.
-pub(crate) fn chosen() -> Option<LUID> {
-    static CHOSEN: OnceLock<Option<LUID>> = OnceLock::new();
-    *CHOSEN.get_or_init(choose)
+/// The picked card (its LUID); `None`: DXGI's first card (no adapter
+/// given). Decided once, on first use.
+pub(crate) fn chosen() -> Option<Picked<LUID>> {
+    static CHOSEN: OnceLock<Option<Picked<LUID>>> = OnceLock::new();
+    CHOSEN.get_or_init(choose).clone()
 }
 
 /// The picked card, for `D3D12CreateDevice`; `None`: no adapter given.
-pub(crate) fn chosen_adapter() -> Option<IDXGIAdapter1> {
-    let luid = chosen()?;
+pub(crate) fn chosen_adapter() -> Option<Picked<IDXGIAdapter1>> {
+    let picked = chosen()?;
     // SAFETY: plain factory and adapter queries.
-    unsafe {
+    let card = unsafe {
         CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(picked.card))
             .inspect_err(|e| {
                 tracing::warn!(error = %e, "host adapter: picked card gone; DXGI's first used");
             })
-            .ok()
-    }
+            .ok()?
+    };
+    Some(Picked {
+        card,
+        first: picked.first,
+        asked: picked.asked,
+    })
 }
 
 /// The card the device was made on, once it is (`made_on`).
@@ -187,8 +221,9 @@ static MADE_ON: OnceLock<LUID> = OnceLock::new();
 /// [`make_with_fallback`]).
 pub(crate) fn made_on(luid: LUID, fell_back: bool) {
     let _ = MADE_ON.set(luid);
-    if fell_back && crate::slfg::backend_streamline() {
-        tracing::warn!("host adapter: Streamline was checked on the picked card, not the device's");
+    if fell_back {
+        // Streamline was checked on the picked card, before the device.
+        crate::slfg::device_moved();
     }
 }
 
@@ -204,7 +239,7 @@ pub(crate) fn device_card() -> Option<(String, LUID)> {
         }
     });
     // SAFETY: plain factory and adapter queries.
-    let adapter = match made.or_else(chosen_adapter) {
+    let adapter = match made.or_else(|| chosen_adapter().map(|picked| picked.card)) {
         Some(adapter) => adapter,
         None => unsafe {
             CreateDXGIFactory1::<IDXGIFactory1>()
@@ -227,7 +262,7 @@ pub(crate) fn name_of(desc: &DXGI_ADAPTER_DESC1) -> String {
     String::from_utf16_lossy(&desc.Description[..len])
 }
 
-fn listed_of(desc: &DXGI_ADAPTER_DESC1) -> Listed {
+fn listed_of(desc: &DXGI_ADAPTER_DESC1, integrated: Option<bool>) -> Listed {
     let flags = (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32;
     Listed {
         name: name_of(desc),
@@ -235,27 +270,77 @@ fn listed_of(desc: &DXGI_ADAPTER_DESC1) -> Listed {
         dedicated: desc.DedicatedVideoMemory as u64,
         // The Basic Render Driver, also when not flagged.
         software: desc.Flags & flags != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c),
+        integrated,
     }
+}
+
+/// DXCore's `IsIntegrated` of each card (by LUID); `None` where DXCore does
+/// not say. `dxcore.dll` is loaded here, not linked: it is missing before
+/// Windows 10 1803.
+fn integrated_of(luids: &[LUID]) -> Vec<Option<bool>> {
+    use windows::Win32::Graphics::DXCore::{IDXCoreAdapter, IDXCoreAdapterFactory, IsIntegrated};
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::core::{GUID, HRESULT, s, w};
+    type Create = unsafe extern "system" fn(*const GUID, *mut *mut std::ffi::c_void) -> HRESULT;
+    // SAFETY: the export has `DXCoreCreateAdapterFactory`'s signature; the
+    // factory it gives is owned by the interface made from it.
+    let factory = unsafe {
+        LoadLibraryW(w!("dxcore.dll")).ok().and_then(|module| {
+            let create: Create =
+                std::mem::transmute(GetProcAddress(module, s!("DXCoreCreateAdapterFactory"))?);
+            let mut raw = std::ptr::null_mut();
+            create(&IDXCoreAdapterFactory::IID, &mut raw).ok().ok()?;
+            (!raw.is_null()).then(|| IDXCoreAdapterFactory::from_raw(raw))
+        })
+    };
+    luids
+        .iter()
+        .map(|luid| {
+            let factory = factory.as_ref()?;
+            // SAFETY: a LUID that lives through the call, and a property
+            // buffer of the size DXCore gives (at most 8 bytes).
+            unsafe {
+                let adapter: IDXCoreAdapter = factory.GetAdapterByLuid(luid).ok()?;
+                if !adapter.IsPropertySupported(IsIntegrated) {
+                    return None;
+                }
+                let size = adapter.GetPropertySize(IsIntegrated).ok()?;
+                let mut value = [0u8; 8];
+                if size == 0 || size > value.len() {
+                    return None;
+                }
+                adapter
+                    .GetProperty(IsIntegrated, size, value.as_mut_ptr().cast())
+                    .ok()?;
+                Some(value[..size].iter().any(|&b| b != 0))
+            }
+        })
+        .collect()
 }
 
 fn same(a: LUID, b: LUID) -> bool {
     a.LowPart == b.LowPart && a.HighPart == b.HighPart
 }
 
-fn choose() -> Option<LUID> {
+fn choose() -> Option<Picked<LUID>> {
     if crate::host::on_wine() {
         return None;
     }
     // SAFETY: plain factory and adapter queries.
     let (listed, luids, order) = unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut listed = Vec::new();
-        let mut luids = Vec::new();
-        while let Ok(adapter) = factory.EnumAdapters1(listed.len() as u32) {
+        let mut descs = Vec::new();
+        while let Ok(adapter) = factory.EnumAdapters1(descs.len() as u32) {
             let Ok(desc) = adapter.GetDesc1() else { break };
-            listed.push(listed_of(&desc));
-            luids.push(desc.AdapterLuid);
+            descs.push(desc);
         }
+        let luids: Vec<LUID> = descs.iter().map(|desc| desc.AdapterLuid).collect();
+        let integrated = integrated_of(&luids);
+        let listed: Vec<Listed> = descs
+            .iter()
+            .zip(integrated)
+            .map(|(desc, i)| listed_of(desc, i))
+            .collect();
         let mut order = Vec::new();
         if let Ok(factory) = factory.cast::<IDXGIFactory6>() {
             let mut at = 0;
@@ -279,6 +364,7 @@ fn choose() -> Option<LUID> {
             vendor = format_args!("{:#06x}", card.vendor),
             dedicated_mb = card.dedicated >> 20,
             software = card.software,
+            integrated = ?card.integrated,
             "host adapters: listed"
         );
     }
@@ -312,7 +398,11 @@ fn choose() -> Option<LUID> {
     }
     match pick {
         Pick::Default => None,
-        Pick::Listed(at) => luids.get(at).copied(),
+        Pick::Listed(at) => luids.get(at).map(|&card| Picked {
+            card,
+            first: at == 0,
+            asked: why == Why::Asked,
+        }),
     }
 }
 
@@ -367,6 +457,15 @@ mod tests {
             vendor,
             dedicated: dedicated_mb << 20,
             software: false,
+            integrated: None,
+        }
+    }
+
+    fn picked(card: &'static str, first: bool) -> Picked<&'static str> {
+        Picked {
+            card,
+            first,
+            asked: true,
         }
     }
 
@@ -507,7 +606,7 @@ mod tests {
     #[test]
     fn picked_card_that_fails_falls_back_to_the_default() {
         let mut tried = Vec::new();
-        let made = make_with_fallback(Some("dGPU"), |card: Option<&&str>| {
+        let made = make_with_fallback(Some(picked("dGPU", false)), |card: Option<&&str>| {
             tried.push(card.copied());
             match card {
                 Some(_) => Err("no enhanced barriers"),
@@ -521,18 +620,59 @@ mod tests {
     #[test]
     fn fallback_only_after_a_failure_on_a_picked_card() {
         let mut tried = Vec::new();
-        let made = make_with_fallback(Some("dGPU"), |card: Option<&&str>| {
+        let made = make_with_fallback(Some(picked("dGPU", false)), |card: Option<&&str>| {
             tried.push(card.copied());
             Ok::<_, &str>(card.copied())
         });
         assert_eq!(made, Ok((Some("dGPU"), false)));
         let mut tried_default = Vec::new();
-        let failed = make_with_fallback(None::<&str>, |card: Option<&&str>| {
+        let failed = make_with_fallback(None::<Picked<&str>>, |card: Option<&&str>| {
             tried_default.push(card.copied());
             Err::<(), _>("no device")
         });
         assert_eq!(failed, Err("no device"));
         assert_eq!(tried, [Some("dGPU")]);
         assert_eq!(tried_default, [None]);
+    }
+
+    /// #426: a Radeon 780M with a 4 GiB frame buffer beside an RX 7700S
+    /// (8176 MB). DXCore says which one is integrated; the memory alone
+    /// does not (4096 MB is more than half of 8176 MB).
+    #[test]
+    fn integrated_card_with_a_large_carve_out_is_left() {
+        let mut listed = vec![
+            card("AMD Radeon(TM) 780M", 0x1002, 4096),
+            card("AMD Radeon(TM) RX 7700S", 0x1002, 8176),
+        ];
+        listed[0].integrated = Some(true);
+        listed[1].integrated = Some(false);
+        assert_eq!(
+            automatic(&listed, &[1, 0], false),
+            (Pick::Listed(1), Why::HighPerformance)
+        );
+        // Two dedicated cards as DXCore tells them: kept, whatever the memory.
+        let mut two = vec![
+            card("GTX 1050", 0x10de, 2048),
+            card("RTX 4090", 0x10de, 24564),
+        ];
+        two[0].integrated = Some(false);
+        two[1].integrated = Some(false);
+        assert_eq!(
+            automatic(&two, &[1, 0], false),
+            (Pick::Default, Why::FirstLooksDedicated)
+        );
+    }
+
+    /// `LARP_ADAPTER=0` (DXGI's first card) that fails is not tried again
+    /// as "DXGI's first card": the error is the answer.
+    #[test]
+    fn first_card_that_fails_is_not_tried_twice() {
+        let mut tried = Vec::new();
+        let made = make_with_fallback(Some(picked("iGPU", true)), |card: Option<&&str>| {
+            tried.push(card.copied());
+            Err::<(), _>("no enhanced barriers")
+        });
+        assert_eq!(made, Err("no enhanced barriers"));
+        assert_eq!(tried, [Some("iGPU")]);
     }
 }

@@ -1922,7 +1922,9 @@ fn create() -> windows::core::Result<Host> {
                 let device = device.ok_or_else(windows::core::Error::empty)?;
                 enhanced_barriers(&device)?;
                 Ok::<_, windows::core::Error>(device)
-            })?;
+            })
+            // What the TDR settings are, also when no card made the device.
+            .inspect_err(|_| crate::tdr::log())?;
         crate::adapter::made_on(device.GetAdapterLuid(), fell_back);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
