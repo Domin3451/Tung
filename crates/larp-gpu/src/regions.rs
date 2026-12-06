@@ -19,7 +19,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
@@ -164,6 +164,20 @@ static TAKEN_NOW: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// The frame each taken buffer was taken in, by start: said with what met
 /// the buffer ([`taken_met`]). Locked after [`OWNED`], never before it.
 static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::new(BTreeMap::new());
+/// Envelopes over [`OWNED`]'s entries, (lowest start, highest end): one of
+/// the pool's ranges, one of taken buffers. A range that meets neither
+/// meets no owned range: asked lock-free before [`OWNED`] is read, by the
+/// checks draws and every read of title memory make. `(usize::MAX, 0)`
+/// while empty. The pool's is exact ([`own`]); the taken one only grows
+/// ([`take`]), as [`ANY_TAKEN`] only sets: a released buffer's addresses
+/// stay in it, and a read there takes the lock for the exact answer.
+static POOL_BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+static TAKEN_BOUNDS: [AtomicUsize; 2] = [AtomicUsize::new(usize::MAX), AtomicUsize::new(0)];
+
+/// Whether `[at, end)` meets `bounds`' envelope.
+fn meets_bounds(bounds: &[AtomicUsize; 2], at: usize, end: usize) -> bool {
+    at < bounds[1].load(Relaxed) && end > bounds[0].load(Relaxed)
+}
 
 /// The taken buffers sharing a byte with `[at, at + len)`, for a log line:
 /// of each its start, its length and the frame it was taken in.
@@ -373,6 +387,9 @@ pub(crate) fn owned(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if !meets_bounds(&POOL_BOUNDS, at, end) && !meets_bounds(&TAKEN_BOUNDS, at, end) {
+        return false;
+    }
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0)
 }
 
@@ -382,6 +399,9 @@ pub(crate) fn touches_owned(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if !meets_bounds(&POOL_BOUNDS, at, end) && !meets_bounds(&TAKEN_BOUNDS, at, end) {
+        return false;
+    }
     meeting(&owned_map(), at, end).next().is_some()
 }
 
@@ -394,6 +414,9 @@ pub(crate) fn touches_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if !meets_bounds(&TAKEN_BOUNDS, at, end) {
+        return false;
+    }
     meeting(&owned_map(), at, end).any(|r| r.2 == Owner::Taken)
 }
 
@@ -403,6 +426,9 @@ pub(crate) fn in_taken(at: usize, len: usize) -> bool {
         return false;
     }
     let end = at.saturating_add(len.max(1));
+    if !meets_bounds(&TAKEN_BOUNDS, at, end) {
+        return false;
+    }
     owned_map().range(..=at).next_back().is_some_and(|(_, v)| end <= v.0 && v.1 == Owner::Taken)
 }
 
@@ -412,6 +438,9 @@ pub(crate) fn taken_meeting(at: usize, len: usize) -> Vec<usize> {
         return Vec::new();
     }
     let end = at.saturating_add(len.max(1));
+    if !meets_bounds(&TAKEN_BOUNDS, at, end) {
+        return Vec::new();
+    }
     meeting(&owned_map(), at, end).filter(|r| r.2 == Owner::Taken).map(|r| r.0).collect()
 }
 
@@ -426,6 +455,8 @@ pub(crate) fn take(start: usize, len: usize) -> bool {
     }
     owned.insert(start, (end, Owner::Taken));
     TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner()).insert(start, crate::frame::current());
+    TAKEN_BOUNDS[0].fetch_min(start, Relaxed);
+    TAKEN_BOUNDS[1].fetch_max(end, Relaxed);
     ANY_OWNED.store(true, Relaxed);
     ANY_TAKEN.store(true, Relaxed);
     TAKEN_NOW[0].fetch_add(1, Relaxed);
@@ -741,6 +772,13 @@ fn own(base: usize, len: usize, kind: u32, flags: u64, protect: u32, title_place
             }
         }
     }
+    // The pool's envelope, exact: its entries may have changed.
+    let (mut lo, mut hi) = (usize::MAX, 0);
+    for (&b, v) in owned.iter().filter(|(_, v)| v.1 == Owner::Pool) {
+        (lo, hi) = (lo.min(b), hi.max(v.0));
+    }
+    POOL_BOUNDS[0].store(lo, Relaxed);
+    POOL_BOUNDS[1].store(hi, Relaxed);
     ANY_OWNED.store(!owned.is_empty(), Relaxed);
 }
 
@@ -762,6 +800,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
     let mut regions = REGIONS.write().unwrap_or_else(|e| e.into_inner());
     if let Some(r) = regions.iter_mut().find(|r| r.base == base && r.len == len) {
         (r.kind, r.flags, r.protect) = (kind, flags, protect);
+        EXEC_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
         return;
     }
     regions.push(Region {
@@ -772,6 +811,7 @@ pub fn reserved(base: usize, len: usize, kind: u32, flags: u64, protect: u32, ti
         protect,
         counts: [const { AtomicU64::new(0) }; COUNTS],
     });
+    EXEC_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 fn smallest(regions: &[Region], at: usize) -> Option<&Region> {
@@ -813,11 +853,68 @@ fn count(from: usize, to: usize, event: Count, bytes: Count) {
 /// memory.
 const GPU_EXECUTE_READ: u32 = 0x8000;
 
+/// The generation of [`REGIONS`], bumped under its write lock
+/// ([`reserved`]): what [`in_execute_read`]'s snapshot of the execute-read
+/// reservations is as old as.
+static EXEC_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// How many execute-read reservations the snapshot holds at most (one is
+/// expected: the transient pool).
+const EXEC_MOST: usize = 8;
+
+thread_local! {
+    /// A thread's snapshot of the execute-read reservations, asked for
+    /// every table-constant fill: the generation it was read at, how many
+    /// there are (`usize::MAX`: more than [`EXEC_MOST`], always read
+    /// [`REGIONS`]), and of each its range and whether it is pristine (no
+    /// other reservation meets its inside unless it holds all of it). A
+    /// range in a pristine one is in it, one in none of them is in none,
+    /// and only the rest read `REGIONS`.
+    static EXEC_SEEN: std::cell::Cell<(u64, usize, [(usize, usize, bool); EXEC_MOST])> =
+        const { std::cell::Cell::new((u64::MAX, 0, [(0, 0, false); EXEC_MOST])) };
+}
+
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// execute-read that is the smallest holding each of its bytes (no
 /// reservation with labels of its own inside it meets the range).
 pub(crate) fn in_execute_read(at: usize, len: usize) -> bool {
     let end = at.saturating_add(len.max(1));
+    let generation = EXEC_GEN.load(std::sync::atomic::Ordering::Acquire);
+    let (seen, mut count, mut ranges) = EXEC_SEEN.with(|s| s.get());
+    if seen != generation {
+        let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
+        (count, ranges) = (0, [(0, 0, false); EXEC_MOST]);
+        for r in regions.iter().filter(|r| r.protect & GPU_EXECUTE_READ != 0) {
+            if count == EXEC_MOST {
+                count = usize::MAX;
+                break;
+            }
+            let (base, top) = (r.base, r.base + r.len);
+            let pristine = !regions.iter().any(|o| {
+                !std::ptr::eq(o, r) && o.base < top && o.base + o.len > base && !(o.base <= base && top <= o.base + o.len)
+            });
+            ranges[count] = (base, top, pristine);
+            count += 1;
+        }
+        // No writer while the read lock is held: the generation is the
+        // regions'.
+        let generation = EXEC_GEN.load(Relaxed);
+        drop(regions);
+        EXEC_SEEN.with(|s| s.set((generation, count, ranges)));
+    }
+    if count <= EXEC_MOST {
+        for &(base, top, pristine) in &ranges[..count] {
+            if at >= base && end <= top {
+                return pristine || in_execute_read_slow(at, end);
+            }
+        }
+        return false;
+    }
+    in_execute_read_slow(at, end)
+}
+
+/// [`in_execute_read`], from [`REGIONS`] itself.
+fn in_execute_read_slow(at: usize, end: usize) -> bool {
     let regions = REGIONS.read().unwrap_or_else(|e| e.into_inner());
     let Some(holder) = smallest(&regions, at) else {
         return false;
