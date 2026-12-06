@@ -1,6 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
+
+/// Collects the numeric `{n}` placeholders substituted by the runtime formatter.
+fn placeholders(text: &str) -> BTreeSet<&str> {
+    let mut found = BTreeSet::new();
+    let mut rest = text;
+    while let Some((_, after_open)) = rest.split_once('{') {
+        let Some((token, after_close)) = after_open.split_once('}') else {
+            break;
+        };
+        if !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_digit()) {
+            found.insert(token);
+        }
+        rest = after_close;
+    }
+    found
+}
 
 struct Locale {
     tag: String,
@@ -269,6 +285,14 @@ fn main() {
                 "{}: message key {key:?} has no English text",
                 path.display(),
             );
+            if i != english {
+                assert_eq!(
+                    placeholders(text),
+                    placeholders(&locales[english].messages[key]),
+                    "{}: message key {key:?} has different {{n}} placeholders than English",
+                    path.display(),
+                );
+            }
             writeln!(output, "({key:?}, {text:?}),").unwrap();
         }
         output.push_str("]},\n");
