@@ -120,6 +120,20 @@ cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
 ```
 
+To run `target\release\larp.exe` straight from the build instead of a `Larp\bin\` folder, it needs the files the release package ships beside it:
+
+- **Agility SDK runtime: `D3D12\` beside `larp.exe`.** Copy `D3D12Core.dll` and `d3d12SDKLayers.dll` from the nuget package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) (`build\native\bin\x64\`) into `target\release\D3D12\`. Without them larp falls back to Windows' own D3D12 runtime and says so on the first line (`D3D12 runtime: asking Windows for SDK version ... (no D3D12\D3D12Core.dll beside larp.exe)`); buffer views by byte offset are then off (`device15=false` in the log), and a view past a buffer's first 4 GiB is refused and can remove the device.
+- **Replacement shaders: `target\shader-replace\`.** The build compiles `shaders\replace\*.hlsl` into `target\shader-replace\*.dxil`. `target\release\larp.exe` does not look there by itself (it looks for `target\release\shader-replace` and `<repo>\shader-replace`, and stops with `Error: no replacement shaders: none of these folders exists`), so set `LARP_SHADER_REPLACE` to `target\shader-replace` as a full Windows path (or copy the whole tree, `heap-2097152\` included, to `target\release\shader-replace`). `shaders\replace` holds the HLSL sources: larp refuses every file there (`folder read ... usable=0 ... refused=157`) and runs the translations instead.
+- **Upscaler: DLSS on NVIDIA.** On Series S (`--console series-s`) with no upscaler there, the title takes its own FidelityFX FSR 4 path, which does not run yet and leaves the 3D scene black ([#81](https://github.com/gamingwithhomie/larp/issues/81)). Put NVIDIA's `nvngx_dlss.dll` in a folder and start with `LARP_UPSCALER=dlss` and `LARP_DLSS_PATH=<that folder>`; the log then has no `dlss ... not used: neither DLSS, FSR nor DittoSR is there` line. `LARP_FSR_PATH` does the same for FSR (the folder of `amd_fidelityfx_loader_dx12.dll`).
+- **`SDL3.dll` beside `larp.exe`** for DualShock 4 / DualSense; without it pads come through XInput only.
+
+```powershell
+$env:LARP_SHADER_REPLACE = "$PWD\target\shader-replace"
+$env:LARP_DLSS_PATH = 'C:\path\to\dlss'      # folder with nvngx_dlss.dll
+$env:LARP_UPSCALER  = 'dlss'
+& .\target\release\larp.exe run "C:\path\to\game_scarlett_master.exe" --execute --console series-s
+```
+
 ---
 
 ## Credits & License
