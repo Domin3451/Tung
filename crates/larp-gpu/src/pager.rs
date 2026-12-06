@@ -1065,9 +1065,9 @@ pub(crate) fn line(frames: f64) {
             |d| format!("in the last {} s", d.as_secs()),
         );
         tracing::info!(
-            "streamed memory: {for_budget} hand-outs refused for the title's budget and {for_room} for room in the \
-             arena {since} (in use {:.1} MB of a {:.1} MB budget); the title may show lower-detail or missing \
-             streamed models and textures until it has room (--stream-budget sets the budget)",
+            "streamed memory: {for_budget} refusals for the title's budget and {for_room} for room in the arena \
+             {since} (in use {:.1} MB of a {:.1} MB budget); while refused, the title may show lower-detail or \
+             missing streamed models and textures",
             mb(used),
             mb(budget),
         );
