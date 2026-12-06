@@ -12,6 +12,7 @@ larp_load_config "$REPO_ROOT"
 CHECK_ONLY=0
 SKIP_D3DCOMPILER=0
 FORCE_D3DCOMPILER=0
+SKIP_SAMPLER_PIN=0
 DLSS_SOURCE_ARG=""
 
 usage() {
@@ -19,13 +20,15 @@ usage() {
 Usage: linux/setup.sh [options]
 
 Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
-and optional NVIDIA DLSS symlinks outside the larp repository.
+optional NVIDIA DLSS symlinks, and the NVIDIA Vulkan static-sampler pinning layer
+outside the larp repository.
 
 Options:
   --check              Check current Linux setup status without modifying anything
   --dlss-dir <dir>     Copy/symlink user-provided nvngx_dlss.dll from <dir>
   --skip-d3dcompiler   Skip winetricks installation of native d3dcompiler_47.dll
   --force-d3dcompiler  Reinstall native d3dcompiler_47.dll via winetricks even if present
+  --skip-sampler-pin   Skip building the NVIDIA Vulkan static-sampler pinning layer
   -h, --help           Show this help message
 EOF
 }
@@ -51,6 +54,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --force-d3dcompiler)
       FORCE_D3DCOMPILER=1
+      shift
+      ;;
+    --skip-sampler-pin)
+      SKIP_SAMPLER_PIN=1
       shift
       ;;
     -h|--help)
@@ -98,6 +105,11 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
         printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_DLSS_DIR"
       fi
     done
+    if [[ -f "$LARP_LINUX_SAMPLER_PIN_DIR/liblarp_sampler_pin.so" && -f "$LARP_LINUX_SAMPLER_PIN_DIR/VkLayer_larp_sampler_pin.json" ]]; then
+      printf '  sampler-pin: built (%s)\n' "$LARP_LINUX_SAMPLER_PIN_DIR/liblarp_sampler_pin.so"
+    else
+      printf '  sampler-pin: not built (run linux/setup.sh with cc, glslangValidator, and Vulkan headers)\n'
+    fi
   fi
   exit 0
 fi
@@ -202,6 +214,12 @@ note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
 NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).
 Copy or symlink nvngx_dlss.dll into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
 EOF
+  fi
+
+  if [[ "$SKIP_SAMPLER_PIN" -eq 0 && -x "$SCRIPT_DIR/sampler-pin/build.sh" ]]; then
+    if ! "$SCRIPT_DIR/sampler-pin/build.sh" "$LARP_LINUX_SAMPLER_PIN_DIR"; then
+      printf 'note: skipped optional NVIDIA sampler-pin Vulkan layer (install glslang + vulkan-headers with VK_EXT_descriptor_heap to enable fast warm compute shader cache hits).\n' >&2
+    fi
   fi
 fi
 

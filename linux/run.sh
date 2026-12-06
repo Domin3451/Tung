@@ -211,6 +211,12 @@ case "$GPU_VENDOR" in
     export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
     export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LARP_LINUX_CACHE/gl-shader-cache}"
 
+    if [[ "${LARP_SAMPLER_PIN_DISABLE:-0}" != "1" && -f "$LARP_LINUX_SAMPLER_PIN_DIR/liblarp_sampler_pin.so" && -f "$LARP_LINUX_SAMPLER_PIN_DIR/VkLayer_larp_sampler_pin.json" ]]; then
+      export VK_ADD_LAYER_PATH="$LARP_LINUX_SAMPLER_PIN_DIR${VK_ADD_LAYER_PATH:+:$VK_ADD_LAYER_PATH}"
+      export VK_INSTANCE_LAYERS="VK_LAYER_LARP_sampler_pin${VK_INSTANCE_LAYERS:+:$VK_INSTANCE_LAYERS}"
+      export LARP_SAMPLER_PLACES
+    fi
+
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
       export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
@@ -243,6 +249,8 @@ PV_RW="$(larp_collect_pv_paths \
   "$LARP_LINUX_CACHE" \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
+  "$LARP_LINUX_SAMPLER_PIN_DIR" \
+  "$(dirname "$LARP_SAMPLER_PLACES")" \
   "${dlss_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
@@ -278,6 +286,9 @@ LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
 LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
+VK_ADD_LAYER_PATH:            ${VK_ADD_LAYER_PATH:-}
+VK_INSTANCE_LAYERS:           ${VK_INSTANCE_LAYERS:-}
+LARP_SAMPLER_PLACES:          ${LARP_SAMPLER_PLACES:-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN

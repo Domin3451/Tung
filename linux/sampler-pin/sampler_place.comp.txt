@@ -1,0 +1,10 @@
+#version 450
+// SPDX-License-Identifier: MIT
+// Adapted from VIctory-xmem (nvidia/um-layer/sampler_place.comp.txt).
+// Minimal compute shader whose sole purpose is to register one embedded static
+// sampler at a deterministic index in NVIDIA's VK_EXT_descriptor_heap range.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) uniform sampler s;
+layout(set = 0, binding = 1) uniform texture2D t;
+layout(set = 0, binding = 2, std430) buffer Out { vec4 v; } o;
+void main() { o.v = textureLod(sampler2D(t, s), vec2(0.5), 0.0); }

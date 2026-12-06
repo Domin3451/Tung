@@ -98,6 +98,8 @@ larp_load_config() {
   export LARP_LINUX_DATA
   export LARP_LINUX_CACHE
   export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
+  export LARP_LINUX_SAMPLER_PIN_DIR="${LARP_LINUX_SAMPLER_PIN_DIR:-$LARP_LINUX_DATA/sampler-pin}"
+  export LARP_SAMPLER_PLACES="${LARP_SAMPLER_PLACES:-$LARP_LINUX_DATA/sampler-places.txt}"
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 

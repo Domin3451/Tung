@@ -1,0 +1,18 @@
+{
+    "file_format_version": "1.2.0",
+    "layer": {
+        "name": "VK_LAYER_LARP_sampler_pin",
+        "type": "GLOBAL",
+        "library_path": "@LIBRARY@",
+        "api_version": "1.4.0",
+        "implementation_version": "1",
+        "description": "Pins VK_EXT_descriptor_heap embedded static samplers for deterministic NVIDIA compute pipeline cache hits",
+        "functions": {
+            "vkGetInstanceProcAddr": "larp_sampler_pin_GetInstanceProcAddr",
+            "vkGetDeviceProcAddr": "larp_sampler_pin_GetDeviceProcAddr"
+        },
+        "disable_environment": {
+            "LARP_SAMPLER_PIN_DISABLE": "1"
+        }
+    }
+}

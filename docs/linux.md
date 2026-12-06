@@ -99,6 +99,7 @@ Once configured, you can start the game simply with:
 - Enables `PROTON_FORCE_NVAPI=1`, `VKD3D_FILTER_DEVICE_NAME=NVIDIA`, `DXVK_FILTER_DEVICE_NAME=NVIDIA`, and persistent NVIDIA GL/Vulkan shader caches outside the repo.
 - Enables `LARP_UPSCALER=dlss`, `LARP_UPSCALER_SCALE=balanced`, and `LARP_REFLEX=boost` when `nvngx_dlss.dll` is present, plus `LARP_FRAME_GENERATION=2x` (`LARP_FRAME_GENERATOR=dlss`) when `nvngx_dlssg.dll` is linked.
 - `VKD3D_CONFIG=pipeline_library_app_cache` keeps compiled pipelines in `larp`'s own disk cache instead of duplicating them in `vkd3d-proton.cache`.
+- **Static-sampler pinning layer (`linux/sampler-pin`)**: when `glslangValidator`, a C compiler, and Vulkan headers with `VK_EXT_descriptor_heap` are available, `linux/setup.sh` builds a tiny standalone Vulkan layer (`liblarp_sampler_pin.so`) into `$LARP_LINUX_DATA/sampler-pin/` and `linux/run.sh` activates it automatically on NVIDIA (`LARP_SAMPLER_PIN_DISABLE=1` disables it). It pre-registers `VK_EXT_descriptor_heap` embedded static samplers in a deterministic order (`$LARP_LINUX_DATA/sampler-places.txt`) on `vkCreateDevice` so parallel compute pipeline workers produce identical NVIDIA cache keys across launches, avoiding multi-minute compute shader recompiles on warm startups.
 
 ### AMD
 
