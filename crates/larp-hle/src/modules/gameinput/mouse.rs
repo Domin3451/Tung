@@ -6,7 +6,7 @@
 //! - Scroll wheel (`WM_MOUSEWHEEL`) for weapon/radio cycling (`LARP_WHEEL_SENS`, `LARP_WHEEL_SCROLL_INVERT`)
 //! - Natural PC GTA keybinds + customizable `controls.ini` beside `larp`
 //! - Auto cursor capture on window click (when in `mnk` mode or no controller used),
-//!   auto release on focus loss, `F10` menu open, or `Alt+Tab`
+//!   auto release on focus loss, `F2` menu open, or `Alt+Tab`
 //! - On the world map the mouse is let go and drives the map (`crate::mapmouse`:
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes
 
@@ -147,7 +147,7 @@ pub(crate) struct ControlMeta {
     pub(crate) default_text: &'static str,
 }
 
-/// Ordered list of controls editable live in `F10 -> Controls`.
+/// Ordered list of controls editable live in `F2 -> Controls`.
 pub(crate) const CONTROLS: &[ControlMeta] = &[
     ControlMeta {
         key: "move_up",
@@ -664,7 +664,7 @@ fn upsert_ini_key(text: &str, key: &str, aliases: &[&str], value: &str) -> Strin
     }
     if !replaced {
         if out_lines.is_empty() {
-            out_lines.push("# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned());
+            out_lines.push("# Mouse & Keyboard controls for larp (editable live via F2 -> Controls)".to_owned());
         }
         out_lines.push(format!("{key} = {value}"));
     }
@@ -1002,7 +1002,7 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
 
 fn default_controls_ini_text() -> String {
     let mut lines = vec![
-        "# Mouse & Keyboard controls for larp (editable live via F10 -> Controls)".to_owned(),
+        "# Mouse & Keyboard controls for larp (editable live via F2 -> Controls)".to_owned(),
         "enabled = 1".to_owned(),
         "sensitivity = 1.00".to_owned(),
         "invert_y = 0".to_owned(),
@@ -1238,6 +1238,46 @@ pub fn handle_window_message(
     };
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
+    // The settings menu takes the mouse while it is open: the cursor shows,
+    // moving picks a row, a click acts, the wheel scrolls.
+    if crate::settings::is_open() && !REBIND_CAPTURING.load(Ordering::Relaxed) {
+        let kind = match message {
+            wm::WM_MOUSEMOVE => Some(0),
+            wm::WM_LBUTTONDOWN => Some(1),
+            wm::WM_MOUSEWHEEL => Some(if ((wparam >> 16) as u16 as i16) > 0 {
+                2
+            } else {
+                3
+            }),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            if CAPTURED.load(Ordering::Relaxed) {
+                set_capture(hwnd, false);
+            }
+            let mut rc = windows_sys::Win32::Foundation::RECT::default();
+            // SAFETY: the window's own handle and a rectangle of ours.
+            let got = unsafe { wm::GetClientRect(hwnd, &mut rc) } != 0;
+            let (w, h) = ((rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32);
+            if got && w > 0.0 && h > 0.0 {
+                let (mut px, mut py) = (
+                    (lparam & 0xFFFF) as u16 as i16 as i32,
+                    ((lparam >> 16) & 0xFFFF) as u16 as i16 as i32,
+                );
+                if message == wm::WM_MOUSEWHEEL {
+                    // The wheel's point is on the screen.
+                    let mut pt = windows_sys::Win32::Foundation::POINT { x: px, y: py };
+                    // SAFETY: as above.
+                    unsafe { windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt) };
+                    (px, py) = (pt.x, pt.y);
+                }
+                if crate::settings::menu_mouse(kind, px as f32 / w, py as f32 / h) {
+                    return true;
+                }
+            }
+        }
+    }
+
     if !mnk_enabled() {
         if CAPTURED.load(Ordering::Relaxed) {
             set_capture(hwnd, false);
@@ -1382,11 +1422,13 @@ pub fn handle_window_message(
             false
         }
         wm::WM_KEYDOWN => {
-            // F10 releases mouse capture cleanly; F5 toggles force on-foot mode,
+            // F2 (the menu) releases mouse capture cleanly; F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
             // and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
-            if wparam == 0x79 /* VK_F10 */ {
+            if wparam == 0x71
+            /* VK_F2 */
+            {
                 set_capture(hwnd, false);
             } else if !is_repeat
                 && !crate::settings::is_open()

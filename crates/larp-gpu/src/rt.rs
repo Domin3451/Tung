@@ -212,13 +212,32 @@ fn ready() -> Option<&'static Ready> {
         .as_ref()
 }
 
+/// Whether host ray tracing runs: `None` until the title first asks for it.
+pub(crate) fn active() -> Option<bool> {
+    READY.get().map(Option::is_some)
+}
+
 /// [`Ready`] if it is made, without making it.
 fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether the user turned ray tracing off (`LARP_RAY_TRACING=0`, also set
+/// from the F2 menu's `ray_tracing = 0` at the start): the layer then
+/// takes the same path as on a card without tier 1.1.
+pub(crate) fn disabled_by_user() -> bool {
+    std::env::var("LARP_RAY_TRACING")
+        .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"))
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
+    if disabled_by_user() {
+        tracing::info!(
+            "host ray tracing: off, turned off by the user (LARP_RAY_TRACING=0 / F2 menu)"
+        );
+        return None;
+    }
     let host = host()?;
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS5::default();
     // SAFETY: a plain query into a struct of its size.

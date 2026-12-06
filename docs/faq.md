@@ -14,7 +14,7 @@ Console titles expect a 16 GB **Unified Memory Architecture (UMA)** where CPU an
 ---
 
 ### 2. Is Ray Tracing on by default? What resolution does `series-s` vs `series-x` run at?
-- **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x` whenever your GPU supports hardware ray tracing.
+- **Ray Tracing:** **Yes!** Hardware Ray Tracing (DXR `Tier 1.1+` via `bvh.rs` / `rt.rs`) is **enabled automatically** in both `series-s` and `series-x` whenever your GPU supports hardware ray tracing. Turn it off in **F2 → Display → Rendering → Ray tracing** (or `LARP_RAY_TRACING=0`); it takes effect at the next start.
 - **Resolution:**
   - **`series-s.cmd`** outputs a `1920x1080` picture (upscaled via DLSS or FSR from internal render scale, e.g. 720p at Quality or 540p at Performance).
   - **`series-x.cmd`** outputs a `3840x2160` (4K) picture (upscaled via DLSS or FSR from internal render scale, e.g. 1440p at Quality or 1080p at Performance).
@@ -51,7 +51,7 @@ Two possibilities:
 - **Crashes after 5–10 minutes:**
   1. Verify the NVIDIA shader heap (`0x001ABC0F`) is actually applied to **`larp.exe`** (`& "C:\path\to\Larp\bin\larp.exe" nv-profile` should say `1024 MiB` or `2048 MiB`, not `512 MiB`).
   2. Open `Larp\options.ini` and set **`stream_budget = 2000`** (or `2200`) so streamed textures don't exceed 8 GB VRAM as you drive across the map.
-  3. Press **`F10`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
+  3. Press **`F2`** in-game and set **Texture Detail** to **`-1`** if VRAM still hits 100%.
   4. On 16 GB RAM PCs, make sure your Windows **Pagefile (Virtual Memory)** is enabled on an SSD (System Managed or 16–32 GB).
 - **Stutters / frame drops in new areas:**
   - Ensure the game and `Larp\cache` are on an **NVMe SSD** (not an HDD).

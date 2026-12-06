@@ -280,7 +280,7 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
 }
 
 /// Whether the title's interactive world map is open and updating (and the
-/// F10 menu is closed).
+/// F2 menu is closed).
 pub fn is_map_active() -> bool {
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || crate::settings::is_open() {

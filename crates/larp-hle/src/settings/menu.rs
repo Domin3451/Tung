@@ -1,4 +1,4 @@
-//! The settings menu over the game: toggled with F10, driven by a pad's
+//! The settings menu over the game: toggled with F2, driven by a pad's
 //! d-pad or left stick, A and B and the shoulders, or by the keyboard's
 //! arrows, Enter, Escape, Tab and the page keys (`crate::modules::gameinput`
 //! gives the buttons held at each of its polls). While it is open, and
@@ -59,14 +59,14 @@ const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
 
-/// Look sensitivity multiplier presets offered in `F10 -> Controls`.
-const SENS_STEPS: &[f32] = &[
+/// Look sensitivity multiplier presets offered in `F2 -> Controls`.
+pub(super) const SENS_STEPS: &[f32] = &[
     0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
 ];
 
 /// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
-#[derive(Clone, Copy, Debug)]
-enum ControlRow {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ControlRow {
     Enabled,
     Sensitivity,
     InvertY,
@@ -125,6 +125,14 @@ pub(super) struct Menu {
     values: Option<std::collections::BTreeMap<String, String>>,
     /// Where the cursor is in the new look.
     pub(super) look: super::look::Place,
+    /// Where the cursor is in the pretty look.
+    pub(super) pretty: super::pretty::Place,
+}
+
+impl Menu {
+    fn pretty_keys_reset(&mut self) {
+        self.pretty.reset_keys();
+    }
 }
 
 /// The menu's own file as it stands: read once, then as changed.
@@ -154,9 +162,59 @@ pub(super) fn set_value(s: &mut State, key: &str, to: Option<&str>) {
     }
 }
 
-/// Whether the classic panel is shown: it is unless the menu file asks for the new look.
-pub(super) fn classic(s: &State) -> bool {
-    value(s, "style").as_deref() != Some("new")
+/// The menu's looks: the pretty floating window (the default), the new
+/// full-screen look, and the classic panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Style {
+    Pretty,
+    New,
+    Classic,
+}
+
+/// Every style, the default first.
+pub(super) const STYLES: [Style; 3] = [Style::Pretty, Style::New, Style::Classic];
+
+/// The style the menu file asks for (the pretty look when it names none).
+///
+/// A style kept by an older larp (before the pretty look; no `menu_version`
+/// in the file) is not used: every user starts on the pretty look once, and
+/// a style chosen since is kept with `menu_version = 2`.
+pub(super) fn style(s: &State) -> Style {
+    if value(s, "menu_version").is_none() {
+        return Style::Pretty;
+    }
+    match value(s, "style").as_deref() {
+        Some("new") => Style::New,
+        Some("classic") => Style::Classic,
+        _ => Style::Pretty,
+    }
+}
+
+pub(super) fn style_index(s: &State) -> usize {
+    STYLES.iter().position(|&st| st == style(s)).unwrap_or(0)
+}
+
+/// A style's name as shown.
+pub(super) fn style_name(st: Style) -> &'static str {
+    match st {
+        Style::Pretty => larp_core::i18n::text("look.menu_style.pretty"),
+        Style::New => larp_core::i18n::text("look.menu_style.new"),
+        Style::Classic => larp_core::i18n::text("look.menu_style.classic"),
+    }
+}
+
+/// The style set to `to` and kept in the menu file.
+pub(super) fn set_style(s: &mut State, to: Style) {
+    if style(s) == to && value(s, "menu_version").is_some() {
+        return;
+    }
+    let name = match to {
+        Style::Pretty => "pretty",
+        Style::New => "new",
+        Style::Classic => "classic",
+    };
+    set_value(s, "menu_version", Some("2"));
+    set_value(s, "style", Some(name));
 }
 
 /// The console chosen for the next start (true: Series S).
@@ -195,10 +253,10 @@ pub(super) fn switch_console(s: &mut State) {
     println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
-/// The other style, kept in its file.
+/// The next style, kept in its file.
 pub(super) fn switch_style(s: &mut State) {
-    let to = !classic(s);
-    set_value(s, "style", Some(if to { "classic" } else { "new" }));
+    let to = STYLES[(style_index(s) + 1) % STYLES.len()];
+    set_style(s, to);
 }
 
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
@@ -283,9 +341,9 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
                 raw_vks
                     .iter()
                     .copied()
-                    .find(|&vk| vk != 0x79 && !is_modifier(vk))
+                    .find(|&vk| vk != 0x71 && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x71));
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
@@ -345,6 +403,18 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
         return true;
     }
 
+    // The pretty look's search takes the keys it types (and `/` that starts it).
+    if s.menu.open && style(s) == Style::Pretty && s.menu.rebind.is_none() {
+        if super::pretty::typing(s, raw_vks) {
+            s.menu.held = held;
+            s.menu.repeat = None;
+            show(s);
+            return true;
+        }
+    } else if !s.menu.open {
+        // Nothing to type into: no key is "new" when the menu opens.
+        s.menu.pretty_keys_reset();
+    }
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
@@ -400,6 +470,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
 pub(super) fn close(s: &mut State) {
     s.menu.open = false;
     s.menu.look.choosing = None;
+    super::pretty::closed(s);
     super::set_menu_open(false);
     s.menu.edit = None;
     s.menu.rebind = None;
@@ -423,9 +494,16 @@ fn keep_cursor_in_view(s: &mut State) {
 }
 
 fn act_on(s: &mut State, act: u32) {
-    if !classic(s) {
-        super::look::act_on(s, act);
-        return;
+    match style(s) {
+        Style::Pretty => {
+            super::pretty::act_on(s, act);
+            return;
+        }
+        Style::New => {
+            super::look::act_on(s, act);
+            return;
+        }
+        Style::Classic => {}
     }
     let page = s.menu.page;
     if page == TAB_CONTROLS {
@@ -476,7 +554,7 @@ fn act_on(s: &mut State, act: u32) {
     keep_cursor_in_view(s);
 }
 
-fn control_choice_count(row: ControlRow) -> usize {
+pub(super) fn control_choice_count(row: ControlRow) -> usize {
     match row {
         ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => 2,
         ControlRow::VehicleAutoCenter | ControlRow::ResetDefaults => 3,
@@ -485,7 +563,7 @@ fn control_choice_count(row: ControlRow) -> usize {
     }
 }
 
-fn control_current_edit_idx(row: ControlRow) -> usize {
+pub(super) fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
         ControlRow::Enabled => usize::from(mouse::live_enabled()),
         ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
@@ -501,7 +579,7 @@ fn control_current_edit_idx(row: ControlRow) -> usize {
     }
 }
 
-fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
+pub(super) fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
         ControlRow::Enabled | ControlRow::InvertY | ControlRow::WheelInvert => {
             if idx == 0 {
@@ -525,7 +603,7 @@ fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     }
 }
 
-fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+pub(super) fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
     let res = match row {
         ControlRow::Enabled => {
             let on = idx != 0;
@@ -665,6 +743,21 @@ fn act_on_controls(s: &mut State, act: u32) {
         return;
     }
     keep_cursor_in_view(s);
+}
+
+/// Starts listening for the key to bind to control `control_idx`.
+pub(super) fn begin_rebind(s: &mut State, control_idx: usize) {
+    mouse::set_capturing_rebind(true);
+    s.menu.rebind = Some(Rebind {
+        control_idx,
+        wait_release: true,
+    });
+    s.menu.note = Some(larp_core::i18n::text("pretty.rebind.listening").to_owned());
+}
+
+/// The control waiting for its new key, if any.
+pub(super) fn rebinding(s: &State) -> Option<usize> {
+    s.menu.rebind.map(|r| r.control_idx)
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
@@ -824,7 +917,9 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+pub(super) fn control_row_info(
+    item: ControlRow,
+) -> (&'static str, String, &'static str, &'static str) {
     let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
     match item {
         ControlRow::Enabled => (
@@ -1002,7 +1097,7 @@ fn show_controls(s: &State) {
     } else if s.menu.edit.is_some() {
         "Left/Right choose   A/Enter set   B/Esc cancel"
     } else {
-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
+        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F2 hide"
     };
     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
     overlay::show(Panel {
@@ -1013,9 +1108,11 @@ fn show_controls(s: &State) {
 
 /// The menu as it stands, shown from the next present: the new look, or
 /// the classic panel if it is chosen or the new look cannot be painted.
-fn show(s: &State) {
-    if !classic(s) && super::look::show(s) {
-        return;
+pub(super) fn show(s: &State) {
+    match style(s) {
+        Style::Pretty if super::pretty::show(s) => return,
+        Style::New if super::look::show(s) => return,
+        _ => {}
     }
     show_classic(s);
 }
@@ -1055,8 +1152,12 @@ fn show_classic(s: &State) {
             rows.push(row(
                 if selected { Band::Selected } else { Band::Plain },
                 vec![
-                    span(LABEL_AT, larp_core::i18n::text("look.menu_style.label"), tone),
-                    span(VALUE_AT, larp_core::i18n::text("look.menu_style.classic"), Tone::Value),
+                    span(
+                        LABEL_AT,
+                        larp_core::i18n::text("look.menu_style.label"),
+                        tone,
+                    ),
+                    span(VALUE_AT, style_name(Style::Classic), Tone::Value),
                     span(WHEN_AT, larp_core::i18n::text("menu.when.now"), Tone::Now),
                 ],
             ));

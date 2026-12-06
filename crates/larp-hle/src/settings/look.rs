@@ -53,14 +53,14 @@ pub(super) enum Item {
     Restart,
 }
 
-struct Section {
-    title: &'static str,
-    items: Vec<Item>,
+pub(super) struct Section {
+    pub(super) title: &'static str,
+    pub(super) items: Vec<Item>,
 }
 
-struct Tab {
-    name: &'static str,
-    sections: Vec<Section>,
+pub(super) struct Tab {
+    pub(super) name: &'static str,
+    pub(super) sections: Vec<Section>,
 }
 
 /// The tested options' places: tab, then its sections and their keys. A
@@ -69,7 +69,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
+            ("look.section.edition", &["+ultimate"]),
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
+            ("look.section.rendering", &["+ray_tracing"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
@@ -86,7 +88,10 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[(
+            "look.section.indicators",
+            &["+perf_style", "+perf_overlay", "+advisor"],
+        )],
     ),
     (
         "look.tab.memory",
@@ -132,7 +137,7 @@ fn untested_tab(key: &str) -> usize {
 }
 
 /// The tabs with the options there are, every option in one of them.
-fn tabs(s: &State) -> Vec<Tab> {
+pub(super) fn tabs(s: &State) -> Vec<Tab> {
     let find = |key: &str| s.opts.iter().position(|o| o.def.key == key);
     let mut placed = vec![false; s.opts.len()];
     let mut tabs: Vec<Tab> = LAYOUT
@@ -202,18 +207,27 @@ fn rows(tab: &Tab) -> Vec<Item> {
     tab.sections.iter().flat_map(|s| s.items.iter().copied()).collect()
 }
 
-fn t(key: &str) -> &str {
+pub(super) fn t(key: &str) -> &str {
     larp_core::i18n::text(key)
 }
 
 /// The new look's share of a press: `act`, the actions pressed or repeating.
 /// How many values a row has and the index of the one it has, in the order
 /// the help lists them; none for a row whose value is not chosen here.
-fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
+pub(super) fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
     match *item {
-        Item::Opt(o) if s.opts[o].env.is_none() => Some((s.opts[o].def.choices.len() + 1, menu::index(s.opts[o].wanted))),
-        Item::Style => Some((2, usize::from(menu::classic(s)))),
-        Item::Text => Some((TEXTS.len(), TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0))),
+        Item::Opt(o) if s.opts[o].env.is_none() => Some((
+            s.opts[o].def.choices.len() + 1,
+            menu::index(s.opts[o].wanted),
+        )),
+        Item::Style => Some((menu::STYLES.len(), menu::style_index(s))),
+        Item::Text => Some((
+            TEXTS.len(),
+            TEXTS
+                .iter()
+                .position(|t| t.0 == text_size(s).0)
+                .unwrap_or(0),
+        )),
         Item::Heap => {
             let now = super::extra::asked().or(super::extra::heap().flatten());
             Some((super::extra::HEAPS.len(), super::extra::HEAPS.iter().position(|&mb| Some(mb) == now).unwrap_or(0)))
@@ -226,18 +240,14 @@ fn values_of(s: &State, item: &Item) -> Option<(usize, usize)> {
 }
 
 /// The row given its value `to`, an index as [`values_of`] counts.
-fn set_to(s: &mut State, item: Item, to: usize) {
+pub(super) fn set_to(s: &mut State, item: Item, to: usize) {
     match item {
         Item::Opt(o) => {
             if menu::index(s.opts[o].wanted) != to {
                 menu::change(s, o, menu::pick(to));
             }
         }
-        Item::Style => {
-            if (to == 1) != menu::classic(s) {
-                menu::switch_style(s);
-            }
-        }
+        Item::Style => menu::set_style(s, menu::STYLES[to % menu::STYLES.len()]),
         Item::Text => menu::set_value(s, "text", (to != 0).then_some(TEXTS[to].0)),
         Item::Heap => {
             let mb = super::extra::HEAPS[to];
@@ -334,9 +344,16 @@ pub(super) fn act_on(s: &mut State, act: u32) {
                 }
             }
             Some(Item::Style) => {
-                if act & RESET == 0 || menu::classic(s) {
-                    menu::switch_style(s);
-                }
+                let n = menu::STYLES.len();
+                let now = menu::style_index(s);
+                let to = if act & RESET != 0 {
+                    0
+                } else if back {
+                    (now + n - 1) % n
+                } else {
+                    (now + 1) % n
+                };
+                menu::set_style(s, menu::STYLES[to]);
             }
             Some(Item::Text) => {
                 let now = TEXTS.iter().position(|t| t.0 == text_size(s).0).unwrap_or(0);
@@ -459,23 +476,31 @@ fn upper(text: &str, chinese: bool) -> String {
 }
 
 /// The sizes of the new look's text: kept value, message key, scale (as Darner's).
-const TEXTS: [(&str, &str, f32); 4] =
-    [("small", "look.text.small", 1.0), ("medium", "look.text.medium", 1.12), ("large", "look.text.large", 1.25), ("xlarge", "look.text.xlarge", 1.4)];
+pub(super) const TEXTS: [(&str, &str, f32); 4] = [
+    ("small", "look.text.small", 1.0),
+    ("medium", "look.text.medium", 1.12),
+    ("large", "look.text.large", 1.25),
+    ("xlarge", "look.text.xlarge", 1.4),
+];
 
-fn text_size(s: &State) -> (&'static str, &'static str, f32) {
+pub(super) fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     let kept = menu::value(s, "text");
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
-fn heap_name(mb: Option<u32>) -> String {
+pub(super) fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
         None => format!("512 MiB ({})", t("look.heap.driver_default")),
     }
 }
 
-fn console_name(series_s: bool) -> &'static str {
-    if series_s { "Xbox Series S" } else { "Xbox Series X" }
+pub(super) fn console_name(series_s: bool) -> &'static str {
+    if series_s {
+        "Xbox Series S"
+    } else {
+        "Xbox Series X"
+    }
 }
 
 fn view(s: &State) -> View {
@@ -483,9 +508,22 @@ fn view(s: &State) -> View {
     let tabs = tabs(s);
     let tab = s.menu.look.tab.min(tabs.len() - 1);
     let list = rows(&tabs[tab]);
-    let at = s.menu.look.row.get(tab).copied().unwrap_or(0).min(list.len().saturating_sub(1));
-    let style_words = [t("look.menu_style.new").to_owned(), t("look.menu_style.classic").to_owned()];
-    let console_words = [console_name(false).to_owned(), console_name(true).to_owned()];
+    let at = s
+        .menu
+        .look
+        .row
+        .get(tab)
+        .copied()
+        .unwrap_or(0)
+        .min(list.len().saturating_sub(1));
+    let style_words: Vec<String> = menu::STYLES
+        .iter()
+        .map(|&st| menu::style_name(st).to_owned())
+        .collect();
+    let console_words = [
+        console_name(false).to_owned(),
+        console_name(true).to_owned(),
+    ];
     let mut lines = Vec::new();
     let mut picked = 0;
     let mut n = 0;
@@ -500,8 +538,8 @@ fn view(s: &State) -> View {
             lines.push(match *item {
                 Item::Style => Line::Row {
                     label: t("look.menu_style.label").to_owned(),
-                    value: style_words[usize::from(menu::classic(s))].clone(),
-                    values: style_words.to_vec(),
+                    value: style_words[menu::style_index(s)].clone(),
+                    values: style_words.clone(),
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -609,7 +647,11 @@ fn view(s: &State) -> View {
         Some(Item::Style) => (
             t("look.menu_style.label").to_owned(),
             t("look.menu_style.about").to_owned(),
-            vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
+            style_words
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (w.clone(), i == menu::style_index(s)))
+                .collect(),
             Vec::new(),
         ),
         Some(Item::Restart) => (
@@ -779,7 +821,7 @@ fn value_of(opt: &super::Opt) -> Option<f64> {
 }
 
 /// The output size chosen (at the next start), else the console's default.
-fn output_size(s: &State) -> (u32, u32) {
+pub(super) fn output_size(s: &State) -> (u32, u32) {
     match opt_of(s, "resolution").and_then(value_of) {
         Some(v) => larp_game::settings::size_of(v),
         None if crate::console::current() == crate::console::Console::SeriesS => (1920, 1080),
@@ -793,7 +835,7 @@ fn upscaler_on(s: &State) -> bool {
 }
 
 /// Whether the option does nothing as the others stand.
-fn unused(s: &State, opt: &super::Opt) -> bool {
+pub(super) fn unused(s: &State, opt: &super::Opt) -> bool {
     match opt.def.key {
         "scaling_mode" => upscaler_on(s),
         "upscaler_mode" => !upscaler_on(s),
@@ -803,7 +845,7 @@ fn unused(s: &State, opt: &super::Opt) -> bool {
 
 /// The render size of a value of the render scale or of the upscaler's mode,
 /// after its name: "2/3 · 1280 × 720".
-fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
+pub(super) fn with_size(s: &State, opt: &super::Opt, pick: Option<usize>, text: String) -> String {
     let (w, h) = output_size(s);
     let size = match opt.def.key {
         "scaling_mode" => {
@@ -850,7 +892,7 @@ pub(super) fn show(s: &State) -> bool {
 
 // ---------------------------------------------------------------- painting
 
-type Rgb = (u8, u8, u8);
+pub(super) type Rgb = (u8, u8, u8);
 
 const PLUM_TL: Rgb = (0x5A, 0x2E, 0x63);
 const PLUM_BL: Rgb = (0x45, 0x24, 0x56);
@@ -937,12 +979,12 @@ const TRANSPARENT: i32 = 1;
 const ANTIALIASED_QUALITY: u32 = 4;
 const DEFAULT_CHARSET: u32 = 1;
 
-type Font = (&'static str, u32, i32);
+pub(super) type Font = (&'static str, u32, i32);
 
 /// A DIB section to paint on: shapes into its pixels, text with GDI as it
 /// comes (GDI leaves the alpha byte of the pixels it touched at 0, which
 /// [`Canvas::finish`] makes solid).
-struct Canvas {
+pub(super) struct Canvas {
     dc: *mut c_void,
     bitmap: *mut c_void,
     old: *mut c_void,
@@ -954,7 +996,7 @@ struct Canvas {
 }
 
 impl Canvas {
-    fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
+    pub(super) fn new(w: u32, h: u32, chinese: bool) -> Option<Canvas> {
         let info = BitmapInfo {
             header: BitmapInfoHeader {
                 size: size_of::<BitmapInfoHeader>() as u32,
@@ -989,7 +1031,7 @@ impl Canvas {
         }
     }
 
-    fn px(&mut self) -> &mut [u8] {
+    pub(super) fn px(&mut self) -> &mut [u8] {
         // SAFETY: the DIB section's pixels, 4 bytes each, ours while the canvas lives; GDI's
         // drawing so far is finished first.
         unsafe {
@@ -1007,7 +1049,7 @@ impl Canvas {
         })
     }
 
-    fn width(&mut self, text: &str, font: Font) -> f32 {
+    pub(super) fn width(&mut self, text: &str, font: Font) -> f32 {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
         let mut size = GdiSize { cx: 0, cy: 0 };
@@ -1020,10 +1062,18 @@ impl Canvas {
     }
 
     /// Text at `x` with its middle at `mid`.
-    fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
+    pub(super) fn text(&mut self, x: f32, mid: f32, text: &str, font: Font, (r, g, b): Rgb) {
         let f = self.font(font);
         let wide: Vec<u16> = text.encode_utf16().collect();
-        let top = mid - font.1 as f32 * if font.0 == BODY_FACE { 0.70 } else { 0.62 };
+        let top = mid
+            - font.1 as f32
+                * if font.0 == BODY_FACE {
+                    0.70
+                } else if font.0.starts_with("Segoe") {
+                    0.72
+                } else {
+                    0.62
+                };
         // SAFETY: our DC and font; the text is ours.
         unsafe {
             SelectObject(self.dc, f);
@@ -1032,13 +1082,13 @@ impl Canvas {
         }
     }
 
-    fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
+    pub(super) fn text_right(&mut self, right: f32, mid: f32, text: &str, font: Font, rgb: Rgb) {
         let w = self.width(text, font);
         self.text(right - w, mid, text, font, rgb);
     }
 
     /// `text` cut with "…" to fit `room`.
-    fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
+    pub(super) fn fitted(&mut self, text: &str, font: Font, room: f32) -> String {
         if self.width(text, font) <= room {
             return text.to_owned();
         }
@@ -1053,7 +1103,7 @@ impl Canvas {
     }
 
     /// `text` broken into lines no wider than `room`.
-    fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
+    pub(super) fn wrap(&mut self, text: &str, font: Font, room: f32) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         let cjk = text.chars().any(|c| larp_core::i18n::char_width(c) > 1);
@@ -1091,7 +1141,16 @@ impl Canvas {
         }
     }
 
-    fn rect(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, rgb: Rgb, a: f32, solid: bool) {
+    pub(super) fn rect(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        rgb: Rgb,
+        a: f32,
+        solid: bool,
+    ) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32).max(0)..(y1.ceil() as i32).min(h) {
@@ -1103,7 +1162,7 @@ impl Canvas {
         }
     }
 
-    fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
+    pub(super) fn gradient(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, left: Rgb, right: Rgb) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         let span = (x1 - x0).max(1.0);
@@ -1118,7 +1177,7 @@ impl Canvas {
         }
     }
 
-    fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
+    pub(super) fn outline(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, t: f32, rgb: Rgb, a: f32) {
         self.rect(x0, y0, x1, y0 + t, rgb, a, true);
         self.rect(x0, y1 - t, x1, y1, rgb, a, true);
         self.rect(x0, y0 + t, x0 + t, y1 - t, rgb, a, true);
@@ -1126,7 +1185,14 @@ impl Canvas {
     }
 
     /// A shape by its signed distance (negative inside) over its box, smoothed at the edge.
-    fn shape(&mut self, (x0, y0, x1, y1): (f32, f32, f32, f32), rgb: Rgb, a: f32, solid: bool, d: impl Fn(f32, f32) -> f32) {
+    pub(super) fn shape(
+        &mut self,
+        (x0, y0, x1, y1): (f32, f32, f32, f32),
+        rgb: Rgb,
+        a: f32,
+        solid: bool,
+        d: impl Fn(f32, f32) -> f32,
+    ) {
         let (w, h) = (self.w, self.h);
         let px = self.px();
         for y in (y0.floor() as i32 - 1).max(0)..(y1.ceil() as i32 + 1).min(h) {
@@ -1139,7 +1205,7 @@ impl Canvas {
         }
     }
 
-    fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
+    pub(super) fn capsule(&mut self, x: f32, y: f32, w: f32, h: f32, rgb: Rgb) {
         let r = h / 2.0;
         let (ax, bx, cy) = (x + r, x + w - r, y + r);
         self.shape((x, y, x + w, y + h), rgb, 1.0, true, |px, py| {
@@ -1148,17 +1214,27 @@ impl Canvas {
         });
     }
 
-    fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
-        self.shape((cx - r, cy - r, cx + r, cy + r), rgb, 1.0, true, |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r);
+    pub(super) fn disc(&mut self, cx: f32, cy: f32, r: f32, rgb: Rgb) {
+        self.shape(
+            (cx - r, cy - r, cx + r, cy + r),
+            rgb,
+            1.0,
+            true,
+            |px, py| ((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r,
+        );
     }
 
-    fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
-        self.shape((cx - r - t, cy - r - t, cx + r + t, cy + r + t), rgb, 1.0, true, |px, py| {
-            (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r).abs() - t / 2.0
-        });
+    pub(super) fn ring(&mut self, cx: f32, cy: f32, r: f32, t: f32, rgb: Rgb) {
+        self.shape(
+            (cx - r - t, cy - r - t, cx + r + t, cy + r + t),
+            rgb,
+            1.0,
+            true,
+            |px, py| (((px - cx).powi(2) + (py - cy).powi(2)).sqrt() - r).abs() - t / 2.0,
+        );
     }
 
-    fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
+    pub(super) fn line(&mut self, (ax, ay): (f32, f32), (bx, by): (f32, f32), t: f32, rgb: Rgb) {
         let (dx, dy) = (bx - ax, by - ay);
         let len2 = (dx * dx + dy * dy).max(1e-6);
         let r = t / 2.0;
@@ -1170,7 +1246,7 @@ impl Canvas {
     }
 
     /// A chevron pointing left or right, its middle at `(x, y)`, `h` high.
-    fn chevron(&mut self, x: f32, y: f32, h: f32, right: bool, rgb: Rgb) {
+    pub(super) fn chevron(&mut self, x: f32, y: f32, h: f32, right: bool, rgb: Rgb) {
         let w = h * 0.45 * if right { 1.0 } else { -1.0 };
         let t = (h * 0.13).max(1.4);
         self.line((x - w / 2.0, y - h / 2.0), (x + w / 2.0, y), t, rgb);
@@ -1178,8 +1254,31 @@ impl Canvas {
     }
 
     /// The picture as RGBA: GDI's letters (alpha left at 0) made solid.
-    fn finish(mut self) -> Vec<[u8; 4]> {
-        self.px().chunks_exact(4).map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }]).collect()
+    pub(super) fn finish(mut self) -> Vec<[u8; 4]> {
+        self.px()
+            .chunks_exact(4)
+            .map(|p| [p[2], p[1], p[0], if p[3] == 0 { 255 } else { p[3] }])
+            .collect()
+    }
+
+    /// [`Self::finish`] with the picture's corners rounded off by `r`
+    /// pixels: what is outside the rounded box is wholly see-through.
+    pub(super) fn finish_rounded(self, r: f32) -> Vec<[u8; 4]> {
+        let (w, h) = (self.w as f32, self.h as f32);
+        let width = self.w as usize;
+        let mut out = self.finish();
+        let r = r.max(0.0);
+        for (i, p) in out.iter_mut().enumerate() {
+            let (x, y) = ((i % width) as f32 + 0.5, (i / width) as f32 + 0.5);
+            let qx = (r - x).max(x - (w - r)).max(0.0);
+            let qy = (r - y).max(y - (h - r)).max(0.0);
+            if qx > 0.0 && qy > 0.0 {
+                let d = (qx * qx + qy * qy).sqrt() - r;
+                let cover = (0.5 - d).clamp(0.0, 1.0);
+                p[3] = (f32::from(p[3]) * cover).round() as u8;
+            }
+        }
+        out
     }
 }
 
@@ -1197,11 +1296,13 @@ impl Drop for Canvas {
     }
 }
 
-fn mix(a: u8, b: u8, t: f32) -> u8 {
-    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round().clamp(0.0, 255.0) as u8
+pub(super) fn mix(a: u8, b: u8, t: f32) -> u8 {
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t)
+        .round()
+        .clamp(0.0, 255.0) as u8
 }
 
-fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
+pub(super) fn mix_rgb(a: Rgb, b: Rgb, t: f32) -> Rgb {
     (mix(a.0, b.0, t), mix(a.1, b.1, t), mix(a.2, b.2, t))
 }
 
