@@ -13,7 +13,7 @@
 //! must be added to `encode` and `decode` too (entries of older builds
 //! are ignored anyway).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -23,16 +23,11 @@ use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
 
 static CACHE: OnceLock<Cache> = OnceLock::new();
-static CACHE_DIR: OnceLock<PathBuf> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
 
-const STAMP_FILE: &str = "translator.stamp";
-const STALE_PREFIX: &str = ".stale-";
-
 /// Keeps translated shaders in `dir` from now on.
 pub fn use_shader_cache(dir: PathBuf) {
-    let _ = CACHE_DIR.set(dir.clone());
     match Cache::open(dir) {
         Ok(cache) => {
             let _ = CACHE.set(cache);
@@ -92,139 +87,8 @@ fn build() -> &'static [u8; 32] {
         }
         // And which clean-up passes ran over the translated code.
         hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-        let digest = *hash.finalize().as_bytes();
-        if let Some(dir) = CACHE_DIR.get() {
-            sync_cache_stamp(dir, &digest, true);
-        }
-        digest
+        *hash.finalize().as_bytes()
     })
-}
-
-fn is_hex_bucket(name: &str) -> bool {
-    name.len() == 2 && name.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-fn is_blob_dir(name: &str) -> bool {
-    name == "blobs" || name.starts_with("blobs-")
-}
-
-fn clean_pipelines_on_upgrade() -> bool {
-    std::env::var("LARP_CLEAN_PIPELINES_ON_UPGRADE")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
-}
-
-/// Validates `shaders_dir/translator.stamp` against `digest`. When the
-/// translator build or host configuration changes, moves stale shader buckets
-/// and sibling `pipelines/blobs*` directories aside atomically and removes
-/// them asynchronously so orphaned gigabytes from earlier builds never pile up.
-fn sync_cache_stamp(shaders_dir: &Path, digest: &[u8; 32], async_delete: bool) {
-    let want = blake3::Hash::from_bytes(*digest).to_hex().to_string();
-    let stamp_path = shaders_dir.join(STAMP_FILE);
-    let pipelines_dir = shaders_dir.with_file_name("pipelines");
-
-    let mut to_remove: Vec<PathBuf> = Vec::new();
-    for parent in [shaders_dir, pipelines_dir.as_path()] {
-        if let Ok(entries) = std::fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str()
-                    && name.starts_with(STALE_PREFIX)
-                {
-                    to_remove.push(entry.path());
-                }
-            }
-        }
-    }
-
-    let existing = std::fs::read_to_string(&stamp_path).ok();
-    let matches = existing.as_deref().map(str::trim) == Some(want.as_str());
-    if !matches {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let stale_tag = format!("{STALE_PREFIX}{}-{unique}", std::process::id());
-        let mut moved_shaders = 0usize;
-        let mut moved_blobs = 0usize;
-
-        if let Ok(entries) = std::fs::read_dir(shaders_dir) {
-            let stale_shaders = shaders_dir.join(&stale_tag);
-            for entry in entries.flatten() {
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                if is_hex_bucket(&name) && entry.path().is_dir() {
-                    if moved_shaders == 0 {
-                        let _ = std::fs::create_dir_all(&stale_shaders);
-                    }
-                    if std::fs::rename(entry.path(), stale_shaders.join(&name)).is_ok() {
-                        moved_shaders += 1;
-                    }
-                }
-            }
-            if moved_shaders > 0 {
-                to_remove.push(stale_shaders);
-            }
-        }
-
-        if pipelines_dir.is_dir()
-            && let Ok(entries) = std::fs::read_dir(&pipelines_dir)
-        {
-            let stale_pipes = pipelines_dir.join(&stale_tag);
-            let clean_catalog = clean_pipelines_on_upgrade();
-            for entry in entries.flatten() {
-                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let move_item = (is_blob_dir(&name) && entry.path().is_dir())
-                    || (clean_catalog
-                        && matches!(name.as_str(), "created-pipelines.bin" | "quad-pipelines.txt"));
-                if move_item {
-                    if moved_blobs == 0 {
-                        let _ = std::fs::create_dir_all(&stale_pipes);
-                    }
-                    if std::fs::rename(entry.path(), stale_pipes.join(&name)).is_ok() {
-                        moved_blobs += 1;
-                    }
-                }
-            }
-            if moved_blobs > 0 {
-                to_remove.push(stale_pipes);
-            }
-        }
-
-        let tmp = shaders_dir.join(format!("{STAMP_FILE}.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, format!("{want}\n")).is_ok() {
-            let _ = std::fs::rename(&tmp, &stamp_path);
-        }
-
-        if moved_shaders > 0 || moved_blobs > 0 {
-            tracing::info!(
-                previous = existing.as_deref().map(str::trim).unwrap_or("none"),
-                current = %want,
-                moved_shader_buckets = moved_shaders,
-                moved_pipeline_items = moved_blobs,
-                "shader cache: translator build changed, pruned stale shader cache and pipeline blobs"
-            );
-        }
-    }
-
-    if !to_remove.is_empty() {
-        let cleanup = move || {
-            for path in to_remove {
-                let _ = if path.is_dir() {
-                    std::fs::remove_dir_all(&path)
-                } else {
-                    std::fs::remove_file(&path)
-                };
-            }
-        };
-        if async_delete {
-            let _ = std::thread::Builder::new()
-                .name("larp-cache-prune".into())
-                .spawn(cleanup);
-        } else {
-            cleanup();
-        }
-    }
 }
 
 /// The translation of a console shader container, from the cache when
@@ -598,46 +462,4 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
-}
-
-#[cfg(test)]
-#[test]
-fn sync_cache_stamp_prunes_stale_buckets_and_blobs_on_mismatch() {
-    let unique = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("larp-stamp-test-{}-{unique}", std::process::id()));
-    let shaders = root.join("shaders");
-    let pipelines = root.join("pipelines");
-    std::fs::create_dir_all(shaders.join("ab")).unwrap();
-    std::fs::write(shaders.join("ab").join("deadbeef"), b"old-dxil").unwrap();
-    std::fs::create_dir_all(pipelines.join("blobs").join("01")).unwrap();
-    std::fs::write(pipelines.join("blobs").join("01").join("oldblob"), b"old-pso").unwrap();
-    std::fs::create_dir_all(pipelines.join("blobs-windows-v1-old")).unwrap();
-    std::fs::write(pipelines.join("created-pipelines.bin"), b"catalog").unwrap();
-
-    let digest_a = [0xAA; 32];
-    sync_cache_stamp(&shaders, &digest_a, false);
-    assert!(!shaders.join("ab").exists(), "stale shader bucket should be pruned");
-    assert!(!pipelines.join("blobs").exists(), "stale legacy blobs should be pruned");
-    assert!(!pipelines.join("blobs-windows-v1-old").exists(), "stale scoped blobs should be pruned");
-    assert!(pipelines.join("created-pipelines.bin").exists(), "catalog should be kept by default");
-    assert!(shaders.join(STAMP_FILE).exists(), "stamp file should be written");
-
-    // Re-populating under the matching stamp must NOT prune.
-    std::fs::create_dir_all(shaders.join("cd")).unwrap();
-    std::fs::write(shaders.join("cd").join("cafebabe"), b"fresh-dxil").unwrap();
-    std::fs::create_dir_all(pipelines.join("blobs-windows-v1-new")).unwrap();
-    sync_cache_stamp(&shaders, &digest_a, false);
-    assert!(shaders.join("cd").join("cafebabe").exists(), "matching stamp must keep shaders");
-    assert!(pipelines.join("blobs-windows-v1-new").exists(), "matching stamp must keep blobs");
-
-    // Changing digest again must prune the previous generation.
-    let digest_b = [0xBB; 32];
-    sync_cache_stamp(&shaders, &digest_b, false);
-    assert!(!shaders.join("cd").exists(), "new digest must prune previous shader buckets");
-    assert!(!pipelines.join("blobs-windows-v1-new").exists(), "new digest must prune previous blobs");
-
-    std::fs::remove_dir_all(root).unwrap();
 }

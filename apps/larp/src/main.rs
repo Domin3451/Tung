@@ -139,9 +139,10 @@ enum Command {
     Config,
     /// Remove cached translated shaders and compiled pipeline blobs without
     /// touching saves or settings (`data/`). With `--all`, also removes the
-    /// recorded pipeline catalog (`created-pipelines.bin` and `quad-pipelines.txt`).
+    /// recorded pipeline catalog (`created-pipelines.bin`, `quad-pipelines.txt`,
+    /// and `imported-hints.txt`).
     CleanCache {
-        /// Also delete `created-pipelines.bin` and `quad-pipelines.txt`.
+        /// Also delete `created-pipelines.bin`, `quad-pipelines.txt`, and `imported-hints.txt`.
         #[arg(long)]
         all: bool,
     },
@@ -287,41 +288,21 @@ fn show_config() -> Result<()> {
 
 fn clean_cache(all: bool) -> Result<()> {
     let cfg = larp_core::Config::load()?;
-    let shaders = cfg.cache_dir.join("shaders");
-    let pipelines = cfg.cache_dir.join("pipelines");
-    let mut removed = 0usize;
-
-    if shaders.exists() {
-        std::fs::remove_dir_all(&shaders)?;
-        println!("removed      {}", shaders.display());
-        removed += 1;
+    let removed = larp_hle::modules::d3d12x::cache_clean::clean_cache(
+        &cfg.cache_dir,
+        &cfg.data_dir,
+        all,
+    )
+    .map_err(anyhow::Error::msg)?;
+    for path in &removed {
+        println!("removed      {}", path.display());
     }
-    if pipelines.is_dir() {
-        for entry in std::fs::read_dir(&pipelines)?.flatten() {
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let remove = name == "blobs"
-                || name.starts_with("blobs-")
-                || name.starts_with(".stale-")
-                || (all && matches!(name, "created-pipelines.bin" | "quad-pipelines.txt"));
-            if !remove {
-                continue;
-            }
-            let path = entry.path();
-            if path.is_dir() {
-                std::fs::remove_dir_all(&path)?;
-            } else {
-                std::fs::remove_file(&path)?;
-            }
-            println!("removed      {}", path.display());
-            removed += 1;
-        }
-    }
-    if removed == 0 {
+    if removed.is_empty() {
         println!("cache already clean ({})", cfg.cache_dir.display());
     } else {
         println!(
-            "done         removed {removed} cache item(s); saves/settings in {} untouched",
+            "done         removed {} cache item(s); saves/settings in {} untouched",
+            removed.len(),
             cfg.data_dir.display()
         );
     }
