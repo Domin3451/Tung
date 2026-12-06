@@ -182,34 +182,12 @@ struct Interface {
     samplers: Vec<([u32; 4], bool)>,
 }
 
-/// These portable lighting replacements embed the 1M-slot heap's null
-/// and shared-CBV slots. Use the translation on a wider heap unless a
-/// replacement compiled for that layout is available.
-fn needs_wide_lighting_variant(hash: &str) -> bool {
-    matches!(
-        hash,
-        "0873f80dd84a3c5c"
-            | "32ed072b9f845048"
-            | "3592426e3e9142d8"
-            | "36f04a4ed0ad1d9b"
-            | "b58eb3ca6ee46427"
-            | "f22a76fcb967ee59"
-            | "f607780aa8e502d0"
-    )
-}
-
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let file = files().get(&(hash.to_owned(), stage))?;
     if larp_shader::emit::view_heap_limit() == (1 << 21) - 1 {
-        if let Some(wide) = file.wide.as_deref() {
-            return Some(wide);
-        }
-        if stage == "compute" && needs_wide_lighting_variant(hash) {
-            tracing::debug!(hash, "shader replacement: using the translation for the wide view heap");
-            return None;
-        }
+        return file.wide.as_deref();
     }
     Some(file)
 }
@@ -245,6 +223,14 @@ fn files() -> &'static HashMap<(String, &'static str), File> {
     FOLDER.get().and_then(|f| f.as_ref().ok()).expect("shader_replace::open succeeded at the start")
 }
 
+/// Active replacements that cannot be used with the wide descriptor heap.
+pub(super) fn missing_wide_variants() -> usize {
+    FOLDER
+        .get()
+        .and_then(|folder| folder.as_ref().ok())
+        .map_or(0, |files| files.values().filter(|file| file.wide.is_none()).count())
+}
+
 /// The replacements' folder: `LARP_SHADER_REPLACE` when set (and not
 /// [`switched_off`]), else the
 /// first that exists of `<executable's folder>\shader-replace` and
@@ -270,17 +256,9 @@ fn folder() -> Result<PathBuf, String> {
 fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let mut files = HashMap::new();
     let mut refused = 0u64;
-    // Profiles can keep the translated game shaders for replacements that
-    // are incompatible with their host descriptor layout.
-    let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
-    let native: std::collections::HashSet<_> = native.split_ascii_whitespace().collect();
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
-    paths.retain(|path| {
-        let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
-    });
     paths.sort();
     let (declarations, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
