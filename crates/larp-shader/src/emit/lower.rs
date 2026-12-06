@@ -6517,13 +6517,13 @@ impl<'a> Lower<'a> {
         addr: Option<&Operand>,
         data: &[Operand],
         elements: &[(u32, u32)],
-    ) -> Option<(V, Vec<(u32, u32)>)> {
+    ) -> Option<(Option<V>, Vec<(u32, u32)>)> {
         let StageIo::Cs(cs) = self.x.native.io else { return None };
         let p = self.x.p;
         let insts = &p.blocks[b].insts;
         let j = (0..i).rev().find(|&j| insts[j].write(Reg::S(EXEC)).is_some())?;
         let Fields::Valu(cmp) = &insts[j].fields else { return None };
-        if insts[j].name() != "v_cmpx_eq_u32" {
+        if !matches!(insts[j].name(), "v_cmpx_eq_u32" | "v_cmpx_eq_i32") {
             return None;
         }
         let place = match cmp.src.as_slice() {
@@ -6561,9 +6561,8 @@ impl<'a> Lower<'a> {
         if (0..3u8).any(|c| cs.threads[usize::from(c)] > 1 && !parts.contains(&c)) {
             return None;
         }
-        let constant = |op: &Operand| -> Option<u32> {
-            let Operand::Vector { reg, .. } = *op else { return None };
-            let k = (j + 1..i).rev().find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
+        let constant_reg = |reg: u8| -> Option<u32> {
+            let k = (0..i).rev().find(|&k| insts[k].write(Reg::V(reg)).is_some())?;
             let Fields::Valu(mov) = &insts[k].fields else { return None };
             if insts[k].name() != "v_mov_b32" || mov.sdwa.is_some() || mov.dpp.is_some() {
                 return None;
@@ -6574,27 +6573,22 @@ impl<'a> Lower<'a> {
                 _ => None,
             }
         };
-        let at = constant(addr?)?;
+        let Operand::Vector { reg: areg, .. } = *addr? else { return None };
+        let at = constant_reg(areg)?;
         let mut out = Vec::new();
         for (e, &(off, w)) in elements.iter().enumerate() {
-            if w != 1 {
-                return None;
+            let Operand::Vector { reg: dreg, .. } = *data.get(e)? else { return None };
+            for k in 0..w {
+                let bytes = at.checked_add(off + 4 * k)?;
+                if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
+                    return None;
+                }
+                let r = dreg.checked_add(u8::try_from(k).ok()?)?;
+                out.push((bytes, constant_reg(r)?));
             }
-            let bytes = at.checked_add(off)?;
-            if bytes % 4 != 0 || bytes / 4 >= cs.lds_bytes() / 4 {
-                return None;
-            }
-            out.push((bytes, constant(data.get(e)?)?));
         }
-        let flat = if self.console_lanes {
-            self.s.flags |= flags::WAVE_OPS;
-            self.console_thread()
-        } else {
-            let (e, i32t) = (self.s.entry, self.s.t.i32);
-            self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[])
-        };
-        let (c, zero) = (self.cur, self.s.m.i32(0));
-        Some((self.s.m.cmp(c, pred::EQ, flat, zero), out))
+        let pre_guard = self.guard(b, j).ok()?;
+        Some((pre_guard, out))
     }
 
     /// LDS (thread-group shared memory) and `ds_swizzle`.
@@ -6740,7 +6734,7 @@ impl<'a> Lower<'a> {
         // that every lane walks to the barriers, which puts many lanes there outside EXEC:
         // for the programs named ([`with_idle_lds_reads`]) they read dword 0 instead.
         let idle = match guard {
-            Some(g) if IDLE_LDS_READS.get() && name.starts_with("ds_read") => Some(g),
+            Some(g) if name.starts_with("ds_read") => Some(g),
             _ => None,
         };
         // shortcut: LDS addresses are taken as dword-aligned and in bounds
@@ -6877,8 +6871,8 @@ impl<'a> Lower<'a> {
             } else {
                 return Err("an LDS write of bytes or halves");
             };
-            if let Some((first, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
-                let at = self.begin_guarded(Some(first));
+            if let Some((pre_guard, constants)) = self.first_thread_init(b, i, addr.as_ref(), data, &elements) {
+                let at = self.begin_guarded(pre_guard);
                 for (bytes, x) in constants {
                     let (index, x) = (self.s.m.i32(bytes / 4), self.s.m.i32(x));
                     let lds = self.s.lds();
@@ -9783,7 +9777,7 @@ impl<'a> Lower<'a> {
                 .all(|r| inst.read(r).is_some_and(|x| self.free.contains_key(&x))),
             _ => false,
         };
-        let r = self.valu_op(inst, guard);
+        let r = self.valu_op(inst, b, guard);
         self.free_on = false;
         self.src0 = None;
         r
@@ -9928,7 +9922,7 @@ impl<'a> Lower<'a> {
         Ok((r, enable))
     }
 
-    fn valu_op(&mut self, inst: &Inst, guard: Option<V>) -> Result<(), Why> {
+    fn valu_op(&mut self, inst: &Inst, b: usize, guard: Option<V>) -> Result<(), Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()
         };
@@ -10237,7 +10231,7 @@ impl<'a> Lower<'a> {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = inst
                     .read(Reg::S(crate::ir::VCC))
-                    .and_then(|v| self.x.st.masks.get(&v).copied())
+                    .and_then(|v| self.x.st.mask_in(b, v))
                     .ok_or("v_div_fmas_f32 without VCC")?;
                 let vcc = self.boolean(m, c)?;
                 let tmp = self.fmad(a, bb, cc);
@@ -10591,7 +10585,7 @@ impl<'a> Lower<'a> {
                 if answer.is_none() {
                     self.free_on = false;
                 }
-                let cond = match mask.and_then(|m| self.x.st.masks.get(&m).copied()) {
+                let cond = match mask.and_then(|m| self.x.st.mask_in(b, m)) {
                     _ if answer.is_some() => answer.expect("checked"),
                     Some(m) => self.boolean(m, c)?,
                     // A mask the code holds as a number (a constant bit
@@ -10644,7 +10638,7 @@ impl<'a> Lower<'a> {
                         _ => None,
                     };
                     let m = m
-                        .and_then(|m| self.x.st.masks.get(&m).copied())
+                        .and_then(|m| self.x.st.mask_in(b, m))
                         .ok_or("a carry-in from an untracked mask")?;
                     Some(self.boolean(m, c)?)
                 } else {
