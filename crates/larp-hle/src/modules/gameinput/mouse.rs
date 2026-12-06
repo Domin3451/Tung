@@ -307,8 +307,22 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "handbrake",
         aliases: &[],
         label: "Driving handbrake (A)",
-        about: "Vehicle handbrake when keyboard_driving=1 (yields to X in Cinematic Camera for Auto Drive).",
+        about: "Land-vehicle handbrake when keyboard_driving=1 (boats keep Space=X to jump; Cinematic Camera yields to X for Auto Drive).",
         default_text: "Space",
+    },
+    ControlMeta {
+        key: "aircraft_yaw_left",
+        aliases: &["yaw_left", "yawleft"],
+        label: "Aircraft yaw left (X)",
+        about: "Rudder / yaw left in aircraft when keyboard_driving=1 (Space takes RB shoot when Q is used for yaw; set none to keep Space/R).",
+        default_text: "Q",
+    },
+    ControlMeta {
+        key: "aircraft_yaw_right",
+        aliases: &["yaw_right", "yawright"],
+        label: "Aircraft yaw right (B)",
+        about: "Rudder / yaw right in aircraft when keyboard_driving=1 (default E; set none to keep Space/R).",
+        default_text: "E",
     },
     ControlMeta {
         key: "right_stick_mouse",
@@ -336,9 +350,13 @@ struct Bindings {
     move_down: u8,
     move_left: u8,
     move_right: u8,
-    /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
-    /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
+    /// Land-vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
+    /// yielding back to Xbox X on boats for boat-to-boat jump and in Cinematic Camera for Auto Drive).
     handbrake_vk: u8,
+    /// Aircraft yaw left / right keys when `keyboard_driving = 1` in `Seat::AircraftPilot`
+    /// (default Q -> Xbox X, E -> Xbox B; 0 / `none` keeps raw on-foot keys).
+    aircraft_yaw_left_vk: u8,
+    aircraft_yaw_right_vk: u8,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
     right_stick_mouse_vk: u8,
@@ -632,6 +650,8 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
         move_left: single_key(&["moveleft", "move_left"], b'A'),
         move_right: single_key(&["moveright", "move_right"], b'D'),
         handbrake_vk: single_key(&["handbrake"], 0x20),
+        aircraft_yaw_left_vk: single_key(&["aircraft_yaw_left", "yaw_left", "yawleft"], b'Q'),
+        aircraft_yaw_right_vk: single_key(&["aircraft_yaw_right", "yaw_right", "yawright"], b'E'),
         right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
     }
 }
@@ -1548,27 +1568,63 @@ fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
-    driving: bool,
+    seat: crate::vehicle::Seat,
     cinematic: bool,
     direct_active: bool,
 ) -> u32 {
-    // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
-    // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
-    // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
-    // enables/disables Auto Drive as prompted on screen.
+    use crate::vehicle::Seat;
+
+    // Land vehicles (`Seat::Driver`): Shift / Ctrl lean, and the configurable handbrake
+    // key (default Space) acts as Xbox A instead of its on-foot binding — yielding back
+    // to Xbox X in Cinematic Camera so holding Space enables Auto Drive.
+    // Boats (`Seat::BoatDriver`): keep W / S gas / brake + Shift / Ctrl trim, but do NOT
+    // remap Space -> A so `[Space] JUMP` onto adjacent boats keeps sending Xbox X.
+    // Aircraft (`Seat::AircraftPilot`): map `aircraft_yaw_left` / `aircraft_yaw_right`
+    // (default Q / E) to GTA VI's aircraft yaw buttons (Xbox X / B) while suppressing
+    // their on-foot actions (Q -> RB shoot, E -> D-Pad Right); when yaw takes an RB-bound
+    // key and Space is bound only to X, Space becomes the RB shoot fallback alongside Mouse5.
+    let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
     let lean_key = |vk: u8| matches!(vk, 0x10 | 0x11 | 0xA0..=0xA3);
-    let handbrake_active = driving && !cinematic && cfg.handbrake_vk != 0;
+    let handbrake_active = seat == Seat::Driver && !cinematic && cfg.handbrake_vk != 0;
+    let piloting = seat == Seat::AircraftPilot;
+    let yaw_left_vk = if piloting { cfg.aircraft_yaw_left_vk } else { 0 };
+    let yaw_right_vk = if piloting { cfg.aircraft_yaw_right_vk } else { 0 };
+    let yaw_stole_rb = piloting
+        && cfg.buttons.iter().any(|&(vk, bit)| {
+            bit == RIGHT_SHOULDER && vk != 0 && (vk == yaw_left_vk || vk == yaw_right_vk)
+        });
+    let space_is_only_x = cfg.buttons.iter().any(|&(vk, bit)| vk == 0x20 && bit == X)
+        && !cfg.buttons.iter().any(|&(vk, bit)| vk == 0x20 && bit != X);
+    let shoot_fallback_vk =
+        if yaw_stole_rb && space_is_only_x && yaw_left_vk != 0x20 && yaw_right_vk != 0x20 {
+            0x20
+        } else {
+            0
+        };
+
     let mut buttons = cfg
         .buttons
         .iter()
         .filter(|&&(vk, _)| {
             !(driving && lean_key(vk))
                 && !(handbrake_active && vk == cfg.handbrake_vk)
+                && !(yaw_left_vk != 0 && vk == yaw_left_vk)
+                && !(yaw_right_vk != 0 && vk == yaw_right_vk)
+                && !(shoot_fallback_vk != 0 && vk == shoot_fallback_vk)
                 && bound_vk_held(keys, mb, vk)
         })
         .fold(0u32, |all, &(_, bit)| all | bit);
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
         buttons |= A;
+    }
+    if yaw_left_vk != 0 && bound_vk_held(keys, mb, yaw_left_vk) {
+        buttons |= X;
+    }
+    if yaw_right_vk != 0 && bound_vk_held(keys, mb, yaw_right_vk) {
+        buttons |= B;
+    }
+    if shoot_fallback_vk != 0 && bound_vk_held(keys, mb, shoot_fallback_vk) {
+        buttons |= RIGHT_SHOULDER;
     }
 
     if cfg.focus_vks.iter().copied().any(|vk| bound_vk_held(keys, mb, vk)) {
@@ -1579,6 +1635,8 @@ fn eval_buttons(
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || (handbrake_active && cfg.handbrake_vk == vk)
+            || (yaw_left_vk != 0 && yaw_left_vk == vk)
+            || (yaw_right_vk != 0 && yaw_right_vk == vk)
             || (direct_active && cfg.right_stick_mouse_vk == vk)
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
@@ -1667,11 +1725,19 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         crate::mousehook::clear_motion();
     }
 
-    let driving = !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed)
-        && crate::vehicle::keyboard_driving()
-        && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
+    let seat = if !FORCE_ON_FOOT_MODE.load(Ordering::Relaxed) && crate::vehicle::keyboard_driving()
+    {
+        crate::vehicle::seat()
+    } else {
+        crate::vehicle::Seat::None
+    };
+    let driving = matches!(
+        seat,
+        crate::vehicle::Seat::Driver | crate::vehicle::Seat::BoatDriver
+    );
+    let piloting = seat == crate::vehicle::Seat::AircraftPilot;
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    let mut buttons = eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active);
+    let mut buttons = eval_buttons(&cfg, keys, mb, seat, cinematic, direct_active);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -1684,17 +1750,21 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     // mouse buttons; the hard LMB/RMB claims only stand while that trigger
     // is not itself bound to a mouse button, so rebinding a trigger frees
     // the mouse button it used to own.
-    let bound_trigger = |vk: u8, hard_bit: u32| -> f32 {
+    let hard_mouse_claimed_by_yaw = |mouse_vk: u8| {
+        piloting
+            && (cfg.aircraft_yaw_left_vk == mouse_vk || cfg.aircraft_yaw_right_vk == mouse_vk)
+    };
+    let bound_trigger = |vk: u8, hard_bit: u32, hard_vk: u8| -> f32 {
         if bound_vk_held(keys, mb, vk) {
             1.0
-        } else if !is_mouse_vk(vk) && mb & hard_bit != 0 {
+        } else if !is_mouse_vk(vk) && !hard_mouse_claimed_by_yaw(hard_vk) && mb & hard_bit != 0 {
             1.0
         } else {
             0.0
         }
     };
-    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT);
-    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT);
+    let mut left_trigger = bound_trigger(cfg.left_trigger_vk, MB_RIGHT, 0x02);
+    let mut right_trigger = bound_trigger(cfg.right_trigger_vk, MB_LEFT, 0x01);
     let mut left_y = on(cfg.move_up) - on(cfg.move_down);
     if driving {
         apply_driving_overrides(
@@ -1817,6 +1887,8 @@ mod tests {
             move_left: b'A',
             move_right: b'D',
             handbrake_vk: 0x20,
+            aircraft_yaw_left_vk: b'Q',
+            aircraft_yaw_right_vk: b'E',
             right_stick_mouse_vk: 0x12,
         }
     }
@@ -1910,16 +1982,17 @@ mod tests {
 
     #[test]
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
+        use crate::vehicle::Seat;
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, Seat::None, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, false), RIGHT_SHOULDER);
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -1928,6 +2001,7 @@ mod tests {
 
     #[test]
     fn melee_alias_and_mouse_button_trigger_binds() {
+        use crate::vehicle::Seat;
         assert_eq!(parse_vk("Mouse1"), Some(0x01));
         assert_eq!(parse_vk("LMB"), Some(0x01));
         assert_eq!(parse_vk("Mouse2"), Some(0x02));
@@ -1936,18 +2010,19 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), 0);
     }
 
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
+        use crate::vehicle::Seat;
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, Seat::Driver, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
     }
@@ -1979,9 +2054,10 @@ mod tests {
 
     #[test]
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
+        use crate::vehicle::Seat;
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, Seat::Driver, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
@@ -1990,23 +2066,56 @@ mod tests {
 
     #[test]
     fn driving_handbrake_sends_a_normally_and_yields_to_x_in_cinematic_mode() {
+        use crate::vehicle::Seat;
         let mut cfg = default_bindings();
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::None, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, Seat::Driver, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, true, false), X);
+        // Boats keep Space as X (boat-to-boat jump), never remapping to A handbrake.
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::BoatDriver, false, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::Driver, false, false), A);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::BoatDriver, false, false), LEFT_SHOULDER);
+    }
+
+    #[test]
+    fn aircraft_pilot_maps_q_e_to_x_b_yaw_and_moves_shoot_to_space() {
+        use crate::vehicle::Seat;
+        let cfg = default_bindings();
+        // Q -> X (Yaw Left), suppressing on-foot RB shoot.
+        assert_eq!(eval_buttons(&cfg, &[ks(b'Q')], 0, Seat::AircraftPilot, false, false), X);
+        // E -> B (Yaw Right), suppressing on-foot D-Pad Right (Right Arrow still works).
+        assert_eq!(eval_buttons(&cfg, &[ks(b'E')], 0, Seat::AircraftPilot, false, false), B);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x27)], 0, Seat::AircraftPilot, false, false), RIGHT);
+        // Space takes RB (Shoot) fallback without also pressing X (Yaw Left).
+        assert_eq!(
+            eval_buttons(&cfg, &[ks(0x20)], 0, Seat::AircraftPilot, false, false),
+            RIGHT_SHOULDER
+        );
+        // Unbound aircraft yaw restores raw on-foot keys.
+        let map = parse_ini_text("aircraft_yaw_left = none\naircraft_yaw_right = none\n");
+        let off = build_bindings(&map);
+        assert_eq!(eval_buttons(&off, &[ks(b'Q')], 0, Seat::AircraftPilot, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&off, &[ks(b'E')], 0, Seat::AircraftPilot, false, false), RIGHT);
+        assert_eq!(eval_buttons(&off, &[ks(0x20)], 0, Seat::AircraftPilot, false, false), X);
+        // Mouse4/Mouse5 yaw suppresses default LB/RB while piloting only.
+        let map_mb = parse_ini_text("aircraft_yaw_left = Mouse4\naircraft_yaw_right = Mouse5\n");
+        let mb = build_bindings(&map_mb);
+        assert_eq!(eval_buttons(&mb, &[], MB_X1, Seat::AircraftPilot, false, false), X);
+        assert_eq!(eval_buttons(&mb, &[], MB_X2, Seat::AircraftPilot, false, false), B);
+        assert_eq!(eval_buttons(&mb, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb, &[], MB_X2, Seat::None, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
