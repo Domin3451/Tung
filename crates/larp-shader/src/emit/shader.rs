@@ -662,6 +662,23 @@ impl Shader {
         nonuniform: bool,
         props: (u32, u32),
     ) -> V {
+        // On Windows AMD (`amdxc64.dll`, RDNA 2/3/4 — #151, #636): table-backed
+        // descriptor indices come from `rawBufferLoad` (VGPR). Scalarizing a
+        // non-constant, uniform pixel-shader index ahead of the clamp keeps the
+        // handle load scalar and prevents out-of-bounds view-heap page faults.
+        // Limited to pixel shaders so compute shaders keep per-lane values intact
+        // (iceboerg00/larp-amd `5d7f95f`).
+        let index = if self.pixel
+            && !nonuniform
+            && !matches!(index, V::Const(_))
+            && super::lower::heap_first_lane_enabled()
+            && !super::lower::in_lane_pairs()
+        {
+            self.flags |= flags::WAVE_OPS;
+            self.op(block, "waveReadLaneFirst.i32", Attr::NoUnwind, self.t.i32, 118, &[index])
+        } else {
+            index
+        };
         // a view index past the host heap (`set_view_heap_limit`) reads its null slot instead
         let limit = VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
         // (as `dx.op.binary` UMin: a compare and select emitted here made the bitcode invalid)
@@ -1220,5 +1237,54 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::emit::lower::set_host_amd;
+
+    /// `heap_first_lane_enabled` scalarizes non-constant, uniform pixel-shader
+    /// heap indices with `WAVE_OPS`, while leaving non-pixel, non-uniform, and
+    /// constant indices untouched.
+    #[test]
+    fn heap_handle_first_lane_pixel_only() {
+        let prev = crate::emit::lower::heap_first_lane_enabled();
+        set_host_amd(true);
+        let enabled = crate::emit::lower::heap_first_lane_enabled();
+
+        // 1. Pixel shader, non-constant, uniform -> sets WAVE_OPS when enabled.
+        let mut ps = Shader::new(true);
+        let entry = ps.entry;
+        let zero = ps.m.i32(0);
+        let dyn_idx = ps.op(entry, "threadId.i32", Attr::ReadNone, ps.t.i32, 93, &[zero]);
+        ps.heap_handle(entry, dyn_idx, false, false, (11, 0));
+        assert_eq!(ps.flags & flags::WAVE_OPS != 0, enabled);
+
+        // 2. Pixel shader, non-uniform -> never sets WAVE_OPS.
+        let mut ps_nu = Shader::new(true);
+        let entry = ps_nu.entry;
+        let zero = ps_nu.m.i32(0);
+        let dyn_idx = ps_nu.op(entry, "threadId.i32", Attr::ReadNone, ps_nu.t.i32, 93, &[zero]);
+        ps_nu.heap_handle(entry, dyn_idx, false, true, (11, 0));
+        assert_eq!(ps_nu.flags & flags::WAVE_OPS, 0);
+
+        // 3. Pixel shader, constant index -> never sets WAVE_OPS.
+        let mut ps_const = Shader::new(true);
+        let entry = ps_const.entry;
+        let c_idx = ps_const.m.i32(42);
+        ps_const.heap_handle(entry, c_idx, false, false, (11, 0));
+        assert_eq!(ps_const.flags & flags::WAVE_OPS, 0);
+
+        // 4. Non-pixel (compute/mesh) shader -> never sets WAVE_OPS.
+        let mut cs = Shader::new(false);
+        let entry = cs.entry;
+        let zero = cs.m.i32(0);
+        let dyn_idx = cs.op(entry, "threadId.i32", Attr::ReadNone, cs.t.i32, 93, &[zero]);
+        cs.heap_handle(entry, dyn_idx, false, false, (11, 0));
+        assert_eq!(cs.flags & flags::WAVE_OPS, 0);
+
+        set_host_amd(prev);
     }
 }
