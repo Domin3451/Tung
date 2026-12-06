@@ -29,11 +29,11 @@ pub fn configure_runtime_dirs(cache_dir: PathBuf, data_dir: PathBuf) {
 /// Runs automatic translator-stamp validation once per process, right before
 /// the first shader translation (after the host GPU has been probed).
 pub(crate) fn sync_runtime_once() {
+    let Some((cache_dir, data_dir)) = RUNTIME_DIRS.get() else {
+        return;
+    };
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
-        let Some((cache_dir, data_dir)) = RUNTIME_DIRS.get() else {
-            return;
-        };
         let digest = translator_digest();
         let clean_pipelines = clean_pipelines_on_upgrade();
         if let Err(err) = sync_stamp(cache_dir, data_dir, &digest, clean_pipelines, true) {
