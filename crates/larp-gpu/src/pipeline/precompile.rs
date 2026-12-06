@@ -81,7 +81,7 @@ pub fn precompile(
 
     // Initialize the host D3D12 device up front (probing wave size, descriptor
     // heap limits, and vkd3d-proton host folder before workers start).
-    if crate::host::host().is_none() && !options.shaders_only {
+    if !options.shaders_only && crate::host::host().is_none() {
         return Err("no host D3D12 device available for pipeline precompilation".to_owned());
     }
 
@@ -155,8 +155,7 @@ pub fn precompile(
         std::thread::scope(|scope| {
             let mut spawned = 0usize;
             for i in 0..thread_count {
-                let mut builder =
-                    std::thread::Builder::new().name(format!("larp-precompile-{i}"));
+                let mut builder = std::thread::Builder::new().name(format!("larp-precompile-{i}"));
                 if let Some(size) = stack {
                     builder = builder.stack_size(size);
                 }

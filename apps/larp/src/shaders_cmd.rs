@@ -228,8 +228,7 @@ fn precompile(
     let opts = larp_hle::modules::d3d12x::PrecompileOptions { jobs, shaders_only };
     let mut printed_progress = false;
     let report = larp_hle::modules::d3d12x::precompile(opts, |done, total| {
-        if total > 0 {
-            let pct = done.saturating_mul(100) / total;
+        if let Some(pct) = done.saturating_mul(100).checked_div(total) {
             print!("\rprecompiling   {done} / {total} ({pct}%)");
             let _ = std::io::stdout().flush();
             printed_progress = true;
@@ -262,7 +261,10 @@ fn precompile(
         println!("  quad masks   {} included", report.quad_variants);
     }
     if report.without_shader > 0 {
-        println!("  missing      {} pipeline(s) had no stored shader container", report.without_shader);
+        println!(
+            "  missing      {} pipeline(s) had no stored shader container",
+            report.without_shader
+        );
     }
     println!(
         "  shaders      {} translated, {} from shader cache",
@@ -280,10 +282,11 @@ fn scan_game_shaders(
 ) -> HashMap<u64, Vec<u8>> {
     let mut files = Vec::new();
     for root in paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if entry.file_type().is_file()
-                && entry.metadata().map_or(0, |m| m.len()) <= MAX_FILE
-            {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if entry.file_type().is_file() && entry.metadata().map_or(0, |m| m.len()) <= MAX_FILE {
                 files.push(entry.into_path());
             }
         }

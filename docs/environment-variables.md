@@ -12,6 +12,10 @@
 | `larp.exe nv-profile --remove` | Removes the `"Larp (shader heap)"` NVIDIA profile (requires Administrator). |
 | `larp.exe zip-logs` | Bundles `logs/*.log`, `options.ini`, `controls.ini`, `crashes.log`, and `settings.ini` into `Larp\logs\larp-logs-<timestamp>.zip` with your Windows username stripped out. |
 | `larp.exe config` | Displays active `LARP_GAME_DIR`, `LARP_CACHE_DIR`, and `LARP_DATA_DIR` paths. |
+| `larp.exe shaders export <out.hints> [--from <file.hints>...] [--no-local] [--build <label>]` | Exports recorded pipelines (`created-pipelines.bin` + `quad-pipelines.txt`) from your local cache (and/or merges existing `.hints` files) into a compressed, BLAKE3-checksummed `.hints` bundle containing **no copyrighted game shader code**. |
+| `larp.exe shaders info <file.hints>` | Verifies a `.hints` recording's checksum and prints its build label, pipeline count, quad-mask variant count, and unique shader hashes per stage. |
+| `larp.exe shaders import <file.hints> [<game_path>...] [--jobs <N>]` | Resolves shader hashes from a shared `.hints` file against your own game files (`LARP_GAME_DIR` or explicit paths) and populates `<cache_dir>\pipelines\`. |
+| `larp.exe shaders precompile [<file.hints>] [--game <path>...] [--jobs <N>] [--shaders-only]` | Translates recorded shaders into `<cache_dir>\shaders\` and compiles host D3D12 pipelines into `<cache_dir>\pipelines\blobs*\` offline (skipping already-cached blobs). Pass `<file.hints>` to import and precompile in one step, or `--shaders-only` to skip host D3D12 compilation. |
 
 ---
 

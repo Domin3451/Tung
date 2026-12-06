@@ -70,7 +70,9 @@ pub const STAGE_NAMES: [&str; 8] = [
 /// The 64-bit short container hash used by `larp-gpu` (`blake3::hash(bytes).to_hex()[..16]`).
 pub fn short_hash_u64(container: &[u8]) -> u64 {
     let hash = blake3::hash(container);
-    let first_eight: [u8; 8] = hash.as_bytes()[..8].try_into().expect("blake3 hash is 32 bytes");
+    let first_eight: [u8; 8] = hash.as_bytes()[..8]
+        .try_into()
+        .expect("blake3 hash is 32 bytes");
     u64::from_be_bytes(first_eight)
 }
 
@@ -156,8 +158,7 @@ impl Recording {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => {
-                return Err(e)
-                    .with_context(|| format!("reading {}", pipelines_path.display()));
+                return Err(e).with_context(|| format!("reading {}", pipelines_path.display()));
             }
         };
         let (parsed, _) = parse_pipeline_catalog(&raw_pipelines);
@@ -244,13 +245,13 @@ impl Recording {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut raw = Vec::new();
         let build_bytes = self.build.as_bytes();
-        let build_len = u32::try_from(build_bytes.len())
-            .context("recording build label exceeds u32 length")?;
+        let build_len =
+            u32::try_from(build_bytes.len()).context("recording build label exceeds u32 length")?;
         raw.extend_from_slice(&build_len.to_le_bytes());
         raw.extend_from_slice(build_bytes);
 
-        let pipe_count = u32::try_from(self.pipelines.len())
-            .context("recording pipeline count exceeds u32")?;
+        let pipe_count =
+            u32::try_from(self.pipelines.len()).context("recording pipeline count exceeds u32")?;
         raw.extend_from_slice(&pipe_count.to_le_bytes());
         for body in &self.pipelines {
             ensure!(
@@ -321,9 +322,7 @@ impl Recording {
         );
 
         let mut at = SliceReader(&raw);
-        let build_len = at
-            .u32()
-            .context("truncated recording build label length")? as usize;
+        let build_len = at.u32().context("truncated recording build label length")? as usize;
         let build_bytes = at
             .bytes(build_len)
             .context("truncated recording build label")?;
@@ -331,9 +330,7 @@ impl Recording {
             .context("recording build label is not valid UTF-8")?
             .to_owned();
 
-        let pipe_count = at
-            .u32()
-            .context("truncated recording pipeline count")? as usize;
+        let pipe_count = at.u32().context("truncated recording pipeline count")? as usize;
         ensure!(
             pipe_count <= MAX_PIPELINES,
             "recording pipeline count {pipe_count} exceeds limit"
@@ -354,9 +351,7 @@ impl Recording {
             pipelines.push(body.to_vec());
         }
 
-        let quad_count = at
-            .u32()
-            .context("truncated recording quad key count")? as usize;
+        let quad_count = at.u32().context("truncated recording quad key count")? as usize;
         ensure!(
             quad_count <= MAX_QUADS,
             "recording quad key count {quad_count} exceeds limit"
@@ -365,7 +360,8 @@ impl Recording {
         for i in 0..quad_count {
             let len = at
                 .u32()
-                .with_context(|| format!("truncated quad key {i} length"))? as usize;
+                .with_context(|| format!("truncated quad key {i} length"))?
+                as usize;
             let key_bytes = at
                 .bytes(len)
                 .with_context(|| format!("truncated quad key {i}"))?;
@@ -390,8 +386,7 @@ impl Recording {
 
     /// Reads and validates a `LRPSHD01` recording file from `path`.
     pub fn read_from(path: &Path) -> Result<Self> {
-        let bytes =
-            std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Self::decode(&bytes).with_context(|| format!("decoding {}", path.display()))
     }
 
@@ -412,8 +407,8 @@ impl Recording {
                 .unwrap_or_default(),
             std::process::id()
         ));
-        let write_result = std::fs::write(&tmp, &encoded)
-            .and_then(|()| std::fs::rename(&tmp, path));
+        let write_result =
+            std::fs::write(&tmp, &encoded).and_then(|()| std::fs::rename(&tmp, path));
         if let Err(e) = write_result {
             let _ = std::fs::remove_file(&tmp);
             return Err(e).with_context(|| format!("writing {}", path.display()));
@@ -659,7 +654,11 @@ fn inflate_exact(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>> {
         if out_pos == expected_len {
             let mut extra = [0u8; 1];
             let status = state
-                .decompress(&compressed[in_pos..], &mut extra, zlib_rs::InflateFlush::NoFlush)
+                .decompress(
+                    &compressed[in_pos..],
+                    &mut extra,
+                    zlib_rs::InflateFlush::NoFlush,
+                )
                 .map_err(|e| anyhow::anyhow!("zlib inflate failed: {e:?}"))?;
             ensure!(
                 status == zlib_rs::Status::StreamEnd && state.total_out() as usize == expected_len,
