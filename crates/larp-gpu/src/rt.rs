@@ -995,8 +995,7 @@ static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
     let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    #[allow(clippy::type_complexity)]
-    let (at, live): (u64, Vec<(u64, u64, ID3D12Resource, Option<Arc<Range>>, Option<Arc<Lease>>, Option<Arc<Span>>)>) = {
+    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
         let m = map();
         let at = BOTTOMS.load(Ordering::Relaxed);
         if let Some((made_at, live)) = kept.as_ref()
@@ -1004,27 +1003,41 @@ fn live() -> Arc<Live> {
         {
             return live.clone();
         }
-        let live = m
-            .as_ref()
-            .map(|m| {
-                m.iter()
-                    .filter(|(_, s)| !s.top)
-                    .map(|(&a, s)| (a, s.gpu, s.resource.clone(), s.range.clone(), s.lease.clone(), s.span.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        (at, live)
+        // Build the persistent arrays directly from the map. The old
+        // intermediate tuple Vec cloned every resource and Arc, then
+        // cloned the Arcs again into the arrays below.
+        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
+        let mut table = Vec::with_capacity(count * 2);
+        let mut offsets = Vec::with_capacity(count);
+        let mut buffers = Vec::with_capacity(count);
+        let mut leases = Vec::with_capacity(count);
+        let mut spans = Vec::with_capacity(count);
+        let mut ranges = Vec::with_capacity(count);
+        if let Some(m) = m.as_ref() {
+            for (&address, structure) in m.iter().filter(|(_, s)| !s.top) {
+                table.extend_from_slice(&[address, structure.gpu]);
+                offsets.push(structure.range.as_ref().map_or(NONE, |r| r.at as u32));
+                buffers.push(structure.resource.clone());
+                if let Some(range) = &structure.range {
+                    ranges.push(range.clone());
+                }
+                if let Some(lease) = &structure.lease {
+                    leases.push(lease.clone());
+                }
+                if let Some(span) = &structure.span {
+                    spans.push(span.clone());
+                }
+            }
+        }
+        (at, table, offsets, buffers, leases, spans, ranges)
     };
     // (in the order of the title addresses: the map's)
-    let mut buffers: Vec<ID3D12Resource> = live.iter().map(|e| e.2.clone()).collect();
     buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
     buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let leases = live.iter().filter_map(|e| e.4.clone()).collect();
-    let spans = live.iter().filter_map(|e| e.5.clone()).collect();
     let live = Arc::new(Live {
-        table: live.iter().flat_map(|e| [e.0, e.1]).collect(),
-        offsets: live.iter().map(|e| e.3.as_ref().map_or(NONE, |r| r.at as u32)).collect(),
-        ranges: Arc::new(live.iter().filter_map(|e| e.3.clone()).collect()),
+        table,
+        offsets,
+        ranges: Arc::new(ranges),
         holds: Arc::new(Holds { buffers, leases, spans }),
     });
     TABLES.fetch_add(1, Ordering::Relaxed);
