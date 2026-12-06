@@ -303,18 +303,84 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
-    /// This worker's own handle, opened again for a read past the file cache
-    /// ([`read_flags`]); `None` once the host refused, or before one is
-    /// asked for (`Io::Direct` only).
-    direct: OnceLock<Option<std::fs::File>>,
+    /// How the workers read it ([`Io`]).
+    io: Io,
+    /// The workers' own handles, opened again from `file` when a worker
+    /// first reads (`None` in a slot: the host refused, the read goes through
+    /// `file`). One for `Io::Overlapped`, one for each worker for
+    /// `Io::Handles` and `Io::Direct`, none for `Io::One`.
+    others: Box<[OnceLock<Option<std::fs::File>>]>,
+}
+
+/// How files are read (`LARP_DSTORAGE_IO`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Io {
+    /// Unset or `one`: all workers through the title's handle. The host does
+    /// the reads of a handle one after the other.
+    One,
+    /// `handles`: a handle for each worker, so their reads go side by side.
+    Handles,
+    /// `overlapped`: one handle opened for overlapped reads, whose reads the
+    /// host does side by side.
+    Overlapped,
+    /// `direct`: the compressed sources past the host's file cache, straight
+    /// into aligned buffers ([`read_direct_source`]), side by side.
+    Direct,
+}
+
+impl Io {
+    fn chosen() -> Io {
+        static CHOSEN: OnceLock<Io> = OnceLock::new();
+        *CHOSEN.get_or_init(|| {
+            let io = match std::env::var("LARP_DSTORAGE_IO").as_deref().map(str::trim) {
+                Ok(v) if v.eq_ignore_ascii_case("handles") => Io::Handles,
+                Ok(v) if v.eq_ignore_ascii_case("overlapped") => Io::Overlapped,
+                Ok(v) if v.eq_ignore_ascii_case("direct") => Io::Direct,
+                _ => Io::One,
+            };
+            tracing::info!(?io, "dstorage: how files are read (LARP_DSTORAGE_IO: one, handles, overlapped, direct)");
+            io
+        })
+    }
 }
 
 impl File {
     fn new(file: std::fs::File, id: Option<store::FileId>) -> File {
+        File::with_io(file, id, Io::chosen())
+    }
+
+    fn with_io(file: std::fs::File, id: Option<store::FileId>, io: Io) -> File {
+        let others = match io {
+            Io::One => 0,
+            Io::Overlapped => 1,
+            Io::Handles | Io::Direct => workers(),
+        };
         File {
             file,
             id,
-            direct: OnceLock::new(),
+            io,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+        }
+    }
+
+    /// Reads at `offset`; as [`FileExt::seek_read`].
+    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        match (self.other_handle(), self.io) {
+            (Some(file), Io::Overlapped) => read_overlapped(file, out, offset),
+            // A direct handle reads whole sectors only: the plain handle
+            // serves the reads that are not through it.
+            (_, Io::Direct) => self.file.seek_read(out, offset),
+            (file, _) => file.unwrap_or(&self.file).seek_read(out, offset),
+        }
+    }
+
+    /// This worker's handle, opened to read as `io` says, if there is one.
+    fn other_handle(&self) -> Option<&std::fs::File> {
+        match self.others.len() {
+            0 => None,
+            n => self.others[this_thread() % n]
+                .get_or_init(|| reopen(&self.file, read_flags(self.io)))
+                .as_ref(),
         }
     }
 
@@ -322,14 +388,39 @@ impl File {
     /// through: one opened again from the title's own handle, so paths on our
     /// virtual drives keep working and the title's access rights are kept
     /// (never a new `File::open` by path). `None` when it could not be
-    /// reopened: the read falls back to the plain handle.
+    /// reopened, or not for `Io::Direct`: the read falls back to the plain
+    /// handle.
     fn direct_handle(&self) -> Option<&std::fs::File> {
-        self.direct
-            .get_or_init(|| {
-                let flags = FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING;
-                reopen(&self.file, flags)
-            })
-            .as_ref()
+        match self.io {
+            Io::Direct => self.other_handle(),
+            _ => None,
+        }
+    }
+}
+
+/// A number for this thread, in the order the threads first read: the slot of
+/// its own handle ([`File::other_handle`]).
+fn this_thread() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static ME: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    ME.with(|me| *me)
+}
+
+/// The flags a worker's handle is opened again with, for a read as `io` says.
+///
+/// Every way of reading but `Io::Direct` asks for random access
+/// (`FILE_FLAG_RANDOM_ACCESS`): it keeps the host from reading further ahead
+/// than the request names, the archives being read at scattered offsets.
+/// `Io::Direct` reads past the file cache (`FILE_FLAG_NO_BUFFERING`) with its
+/// reads side by side (`FILE_FLAG_OVERLAPPED`).
+fn read_flags(io: Io) -> u32 {
+    const FILE_FLAG_RANDOM_ACCESS: u32 = 0x1000_0000;
+    match io {
+        Io::One | Io::Handles => FILE_FLAG_RANDOM_ACCESS,
+        Io::Overlapped => FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS,
+        Io::Direct => FILE_FLAG_OVERLAPPED | FILE_FLAG_NO_BUFFERING,
     }
 }
 
@@ -1736,7 +1827,7 @@ impl std::ops::Deref for Held {
 /// unbuffered read must be whole sectors, so a file that ends inside the
 /// last one reports the end even where the bytes are there.
 fn read_file(request: &Request, size: usize) -> Result<Scratch, HRESULT> {
-    if let Some(file) = direct_io().then(|| source_file(request)).flatten().and_then(File::direct_handle) {
+    if let Some(file) = source_file(request).and_then(File::direct_handle) {
         match read_direct_source(file, request.offset, size) {
             Ok(Some(scratch)) => return Ok(scratch),
             Ok(None) => {}
@@ -1747,21 +1838,6 @@ fn read_file(request: &Request, size: usize) -> Result<Scratch, HRESULT> {
     let mut bytes = Scratch::dirty(size);
     read_into(request, &mut bytes)?;
     Ok(bytes)
-}
-
-/// `LARP_DSTORAGE_IO=direct`: compressed sources are read past the host's
-/// file cache. Off unless set, as in RedHex (`da5e21e6`, where `direct` is
-/// one of its read modes and not the default): reads past the cache are
-/// never served from memory, so a second start, which finds the title's
-/// archives in the cache, would read them from the disk again; whether the
-/// saved copies make up for that on a fast disk is to be measured.
-fn direct_io() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = std::env::var("LARP_DSTORAGE_IO").is_ok_and(|v| v.trim().eq_ignore_ascii_case("direct"));
-        tracing::info!(direct = on, "dstorage: compressed sources past the file cache (LARP_DSTORAGE_IO=direct)");
-        on
-    })
 }
 
 /// The request's file, if it names one.
@@ -2072,16 +2148,14 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let file = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let mut done = 0;
     let mut tries = 0;
     loop {
         if done == out.len() {
             break Ok(());
         }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
+        match file.read_at(&mut out[done..], request.offset + done as u64) {
             Ok(0) => break Err(END_OF_FILE),
             Ok(n) => {
                 done += n;
@@ -2179,6 +2253,41 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod queue_tests {
     use super::*;
+
+    /// Every way of reading gives a file's bytes, from several threads at
+    /// once, at offsets that are not sectors (the direct way is read through
+    /// `read_direct_source`, so here it is the plain handle's read).
+    #[test]
+    fn every_way_of_reading_a_file_gives_its_bytes() {
+        let path = std::env::temp_dir().join(format!("larp-io-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        for io in [Io::One, Io::Handles, Io::Overlapped, Io::Direct] {
+            let file = std::sync::Arc::new(File::with_io(std::fs::File::open(&path).unwrap(), None, io));
+            let threads: Vec<_> = (0..4usize)
+                .map(|t| {
+                    let (file, data) = (file.clone(), data.clone());
+                    std::thread::spawn(move || {
+                        for k in 0..50usize {
+                            let (at, len) = ((t * 7919 + k * 4001) % 200_000, 1 + (k * 977) % 50_000);
+                            let mut out = vec![0u8; len];
+                            let mut done = 0;
+                            while done < len {
+                                let n = file.read_at(&mut out[done..], (at + done) as u64).unwrap();
+                                assert!(n > 0, "{io:?}");
+                                done += n;
+                            }
+                            assert_eq!(out, data[at..at + len], "{io:?}");
+                        }
+                    })
+                })
+                .collect();
+            for thread in threads {
+                thread.join().unwrap();
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
 
     #[test]
     fn the_staging_gate_charges_plain_files_and_the_overlapping_decode_buffers() {
