@@ -69,16 +69,8 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.display",
         &[
-            (
-                "look.section.output",
-                &[
-                    "*console",
-                    "+display_mode",
-                    "resolution",
-                    "frame_rate",
-                    "sync_interval",
-                ],
-            ),
+            ("look.section.edition", &["+ultimate"]),
+            ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.rendering", &["+ray_tracing"]),
             ("look.section.image", &["gamma", "exposure"]),
             ("look.section.language", &["language"]),

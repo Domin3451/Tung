@@ -769,7 +769,40 @@ fn default_index(row: Row) -> Option<usize> {
 
 /// The row's value moved one along (`back`: one back), or to its default
 /// (`reset`), and saved. True if a value changed.
+/// Whether "I own the Ultimate Edition" is on (`None`: not offered, or set
+/// by the environment).
+fn ultimate_on(s: &State) -> Option<bool> {
+    let k = super::extra::start("ultimate")?;
+    if super::extra::fixed(k) {
+        return None;
+    }
+    Some(super::extra::STARTS[k].values[super::extra::current(s, k)].0 == "1")
+}
+
+/// Turns "I own the Ultimate Edition" on (it does not turn off). True if it changed.
+fn activate_ultimate(s: &mut State) -> bool {
+    let Some(k) = super::extra::start("ultimate") else { return false };
+    if ultimate_on(s) != Some(false) {
+        return false;
+    }
+    super::extra::set(s, k, 1);
+    s.menu.pretty.saved = true;
+    s.menu.note = Some(t("pretty.ultimate.done").to_owned());
+    true
+}
+
 fn step(s: &mut State, row: Row, back: bool, reset: bool) -> bool {
+    // "I own the Ultimate Edition" only turns on: once on, it stays.
+    if let Row::Item(Item::Start(k)) = row
+        && super::extra::STARTS[k].key == "ultimate"
+    {
+        if ultimate_on(s) == Some(true) {
+            s.menu.pretty.saved = false;
+            s.menu.note = Some(t("pretty.ultimate.stays").to_owned());
+            return false;
+        }
+        return activate_ultimate(s);
+    }
     match row {
         Row::Item(Item::Restart | Item::Heap) => false,
         Row::Item(item) => {
@@ -1007,6 +1040,8 @@ struct View {
     text: f32,
     /// The search typed, if searching.
     search: Option<String>,
+    /// The "I own the Ultimate Edition" button: `Some(on)`, `None` if not offered.
+    ultimate: Option<bool>,
 }
 
 fn view(s: &State) -> View {
@@ -1063,6 +1098,7 @@ fn view(s: &State) -> View {
         see: menu::see(s),
         text: look::text_size(s).2,
         search: p.search.clone(),
+        ultimate: ultimate_on(s),
     }
 }
 
@@ -1093,6 +1129,8 @@ enum Hit {
     Right(usize),
     /// The search box.
     Search,
+    /// The Ultimate Edition button.
+    Ultimate,
 }
 
 /// The places of the last painting, as shares of the window (left, top,
@@ -1153,6 +1191,7 @@ pub(super) fn mouse(s: &mut State, what: Mouse, u: f32, v: f32) -> bool {
     match (what, hit) {
         // Hovering picks nothing: only a click does (no repaint while the mouse moves).
         (Mouse::Move, _) => false,
+        (Mouse::Click, Hit::Ultimate) => activate_ultimate(s),
         (Mouse::Click, Hit::Search) => {
             begin_search(s);
             true
@@ -1432,7 +1471,26 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
     // The sections, as pills; the one shown filled, ringed while the cursor is on them.
     let tab_mid = x(104.0);
     let tab_font = font(15.5, 600);
-    let (room0, room1) = (x(PAD), fw - x(PAD));
+    let (room0, mut room1) = (x(PAD), fw - x(PAD));
+    // The Ultimate Edition button, at the row's right end.
+    if let Some(on) = v.ultimate {
+        let uf = font(14.0, 700);
+        let text = if on { format!("★ {}  ✓", t("pretty.ultimate.owned")) } else { format!("★ {}", t("pretty.ultimate.activate")) };
+        let bw = c.width(&text, uf) + x(32.0);
+        let bh = x(34.0) * ts.min(1.25);
+        let b = (room1 - bw, tab_mid - bh / 2.0, room1, tab_mid + bh / 2.0);
+        if on {
+            round_rect(&mut c, b, bh / 2.0, GOOD, 0.10);
+            round_ring(&mut c, b, bh / 2.0, k.max(1.0), GOOD, 0.45);
+            c.text(b.0 + x(16.0), tab_mid, &text, uf, GOOD);
+        } else {
+            round_rect(&mut c, b, bh / 2.0, WARN, 0.20);
+            round_ring(&mut c, b, bh / 2.0, k.max(1.0), WARN, 0.85);
+            c.text(b.0 + x(16.0), tab_mid, &text, uf, WARN);
+            hits.push((share(b), Hit::Ultimate));
+        }
+        room1 = b.0 - x(12.0);
+    }
     let (pad_x, gap) = (x(16.0), x(8.0));
     let widths: Vec<f32> = v
         .tabs
@@ -1956,6 +2014,7 @@ mod tests {
             see: 20,
             text: 1.0,
             search: None,
+            ultimate: Some(false),
         }
     }
 

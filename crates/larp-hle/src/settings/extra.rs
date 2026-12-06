@@ -37,6 +37,8 @@ const ON_OFF: &[(&str, &str)] = &[("1", "menu.choice.on"), ("0", "menu.choice.of
 
 /// Every start option, by its key in `LAYOUT` (`+key`).
 pub(super) const STARTS: &[Start] = &[
+    // The Ultimate Edition Upgrade, for those who own it (off by default).
+    Start { key: "ultimate", store: Store::Menu, values: OFF_ON, first: Some("LARP_OWNED") },
     Start {
         key: "vehicle_auto_center",
         store: Store::Controls,

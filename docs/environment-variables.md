@@ -42,6 +42,7 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_RAY_TRACING` | `0`, `1` | `1` | `0` turns hardware ray tracing off even on cards that support it (also F2 → Display → Rendering → Ray tracing; takes effect at the next start). |
 | `LARP_PERF_STYLE` | `pretty`, `classic` | `pretty` | Look of the F9 performance panel: the compact pretty card (FPS rendered / with frame generation, lows, frame graph, GPU, CPU, RAM, VRAM, bottleneck) or the classic detailed text panel. |
 | `LARP_DARK_TITLE` | `auto`, `1`, `0` | `auto` | Applies Windows 10/11 dark title bar (`auto` follows system theme). |
+| `LARP_OWNED` | store ids, comma-separated | unset | Add-ons you own on your console account (for example `9PN4LLBR8RCH`, the Ultimate Edition Upgrade) get a valid licence. Only the ids listed are granted; every id the game asks about is written to the log once. The menu's **Display → Edition → I own the Ultimate Edition** (off by default) sets the Upgrade's id at the next start. |
 | `LARP_SKIP_INTRO` | `0`, `1` | `0` | Skips the intro movie at start (the 3840x2160, 450-frame first movie), straight to the menu. No later movie is skipped. |
 | `LARP_SKIP_BINK` | `0`, `1`, `all` | `0` | Skips Bink movies: `1` those that play once (logos, intros), `all` the looping ones too (menu backgrounds, which then stay dark). Movies looked up by `GetProcAddress` are not wrapped. |
 | `LARP_EXPOSURE` | `-2.0` .. `+2.0` | `0.0` | Live brightness offset in EV (also adjustable live in the `F2` menu). |
