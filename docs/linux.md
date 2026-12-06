@@ -109,12 +109,12 @@ Once configured, you can start the game simply with:
 
 ## First-Run Shader Pre-Warming & Controls
 
-- **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines while holding title input on the landing screen (`Compiling pipelines` bar at the top). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading, which triggers a second render-phase batch (`~23,500` pipelines). Both batches cache to disk for fast subsequent launches.
+- **Two-stage pipeline pre-warming**: on a cold first launch, `larp` pre-warms roughly `~60,000` startup pipelines while holding title input on the landing screen (`Compiling pipelines` bar at the top). Press **Cross (`X`) / `A` / `Enter`** after input unlocks to start loading, which triggers a second render-phase batch (`~23,500` pipelines). On an NVIDIA L4 with Proton Experimental, a cold launch could exceed ten minutes before reaching the game world. Both batches cache to disk for fast subsequent launches.
 - **Overlays & windowing**:
   - `F9`: Toggle performance overlay.
   - `F10`: Toggle live `larp` settings menu (writes to `settings.ini`).
   - `Alt+Enter`: Toggle borderless fullscreen (`LARP_DISPLAY_MODE=borderless` can also be used safely at startup).
-- **Controllers & KB+M**: DualSense/DualShock 4 controllers work natively over Bluetooth/USB HID; once a controller button is pressed, keyboard-to-pad fallback steps aside automatically.
+- **Controllers & KB+M**: DualSense/DualShock 4 controllers work natively over Bluetooth/USB HID; once a controller button is pressed, keyboard-to-pad fallback steps aside automatically. If your controller connects after launch, set `LARP_PROMPTS=xbox` or `playstation` in `~/.config/larp/linux.env` before starting the game to select controller button icons.
 
 ---
 
