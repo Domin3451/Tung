@@ -59,7 +59,7 @@ const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
 
-/// Look sensitivity multiplier presets offered in `F10 -> Controls`.
+/// Look sensitivity multiplier presets offered in `F2 -> Controls`.
 pub(super) const SENS_STEPS: &[f32] = &[
     0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
 ];

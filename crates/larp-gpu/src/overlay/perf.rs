@@ -49,7 +49,7 @@ pub fn toggle() {
 }
 
 /// Whether the panel is drawn in the pretty style (the default) rather
-/// than the classic text panel; `LARP_PERF_STYLE=classic` or the F10 menu
+/// than the classic text panel; `LARP_PERF_STYLE=classic` or the F2 menu
 /// picks the classic one.
 static PRETTY: AtomicU32 = AtomicU32::new(UNREAD);
 
