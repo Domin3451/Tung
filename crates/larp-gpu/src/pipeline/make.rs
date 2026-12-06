@@ -1582,6 +1582,7 @@ mod tests {
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
+            renodx: None,
         });
         Arc::new(Pending::new(vec![shader], None))
     }
