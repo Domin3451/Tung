@@ -20,6 +20,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::System::Power::{ES_CONTINUOUS, ES_DISPLAY_REQUIRED, SetThreadExecutionState};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
@@ -14321,6 +14322,59 @@ pub(crate) fn transition(
     }
 }
 
+thread_local! {
+    /// The display request belongs to the thread that owns the host window.
+    static DISPLAY_REQUESTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Sets or clears the display-only power request on the window-owning thread.
+fn set_display_required(required: bool) {
+    DISPLAY_REQUESTED.with(|state| {
+        if state.get() == required {
+            return;
+        }
+        let flags = ES_CONTINUOUS | if required { ES_DISPLAY_REQUIRED } else { 0 };
+        // SAFETY: this is called only from the host window's message thread.
+        if unsafe { SetThreadExecutionState(flags) } == 0 {
+            tracing::warn!("host window: could not update the display power request");
+        } else {
+            state.set(required);
+        }
+    });
+}
+
+/// Whether the host window is foreground and not minimized.
+fn window_is_foreground(hwnd: HWND) -> bool {
+    !hwnd.0.is_null() && unsafe { GetForegroundWindow() == hwnd && !IsIconic(hwnd).as_bool() }
+}
+
+fn display_state(message: u32, wparam: usize, foreground: bool, not_minimized: bool) -> Option<bool> {
+    match message {
+        WM_ACTIVATE => Some((wparam & 0xFFFF) != WA_INACTIVE as usize && not_minimized),
+        WM_SIZE => Some(wparam != SIZE_MINIMIZED as usize && foreground),
+        WM_NCDESTROY => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod display_power_tests {
+    use super::display_state;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_ACTIVATE, WM_NCDESTROY, WM_SIZE};
+
+    #[test]
+    fn display_request_follows_activation_minimize_restore_and_destroy() {
+        assert_eq!(display_state(WM_ACTIVATE, 1, false, true), Some(true));
+        assert_eq!(display_state(WM_ACTIVATE, 0, false, true), Some(false));
+        assert_eq!(display_state(WM_ACTIVATE, 1, false, false), Some(false));
+        assert_eq!(display_state(WM_SIZE, 1, false, false), Some(false));
+        assert_eq!(display_state(WM_SIZE, 0, true, false), Some(true));
+        assert_eq!(display_state(WM_SIZE, 0, false, false), Some(false));
+        assert_eq!(display_state(WM_NCDESTROY, 0, false, false), Some(false));
+        assert_eq!(display_state(0x000F, 0, false, false), None);
+    }
+}
+
 /// A window of the given client size, owned by its own message thread.
 fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
     let (sender, receiver) = std::sync::mpsc::channel();
@@ -14329,9 +14383,13 @@ fn window(width: u32, height: u32) -> windows::core::Result<HWND> {
         .spawn(move || {
             let made = make_window(width, height);
             let ok = made.is_ok();
+            if let Ok(hwnd) = &made {
+                set_display_required(window_is_foreground(*hwnd));
+            }
             let _ = sender.send(made.map(|h| h.0 as usize));
             if ok {
                 pump();
+                set_display_required(false);
             }
         })
         .map_err(|_| windows::core::Error::empty())?;
@@ -14347,6 +14405,11 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let foreground = message == WM_SIZE && window_is_foreground(hwnd);
+    let not_minimized = message == WM_ACTIVATE && unsafe { !IsIconic(hwnd).as_bool() };
+    if let Some(required) = display_state(message, wparam.0, foreground, not_minimized) {
+        set_display_required(required);
+    }
     if alt_enter(hwnd.0, message, wparam.0, lparam.0) {
         return LRESULT(0);
     }
