@@ -239,19 +239,27 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+const TIGHT_VRAM_BYTES: u64 = 8 << 30;
+
+fn is_tight_budget(budget: Option<u64>, asked: u64) -> bool {
+    if let Some(b) = budget {
+        return b <= TIGHT_VRAM_BYTES;
+    }
+    asked != 0 && asked <= TIGHT_VRAM_BYTES
+}
+
+fn place_limit(budget: u64) -> u64 {
+    if budget <= TIGHT_VRAM_BYTES { budget / 10 * 6 } else { budget / 10 * 8 }
+}
+
 /// Whether the card's effective VRAM budget is tight (<= 8 GiB).
 pub(crate) fn tight_vram() -> bool {
-    const TIGHT: u64 = 8 << 30;
-    if let Some(f) = figures() {
-        return f.budget <= TIGHT;
-    }
-    let asked = ASKED.load(Relaxed);
-    asked != 0 && asked <= TIGHT
+    is_tight_budget(figures().map(|f| f.budget), ASKED.load(Relaxed))
 }
 
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let limit = if f.budget <= (8 << 30) { f.budget / 10 * 6 } else { f.budget / 10 * 8 };
+    let limit = place_limit(f.budget);
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
@@ -362,4 +370,34 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+
+#[cfg(test)]
+mod tight_vram_tests {
+    use super::*;
+
+    #[test]
+    fn tight_vram_boundary_and_asked_fallback() {
+        let eight_gib = 8u64 << 30;
+        // Live figures() budget boundary: <= 8 GiB is tight, > 8 GiB is not.
+        assert!(is_tight_budget(Some(7200 << 20), 0));
+        assert!(is_tight_budget(Some(eight_gib), 0));
+        assert!(!is_tight_budget(Some(eight_gib + 1), 0));
+        assert!(!is_tight_budget(Some(12u64 << 30), 7200 << 20));
+
+        // Fallback to ASKED when figures() is unavailable.
+        assert!(!is_tight_budget(None, 0));
+        assert!(is_tight_budget(None, 7200 << 20));
+        assert!(is_tight_budget(None, eight_gib));
+        assert!(!is_tight_budget(None, eight_gib + 1));
+    }
+
+    #[test]
+    fn place_limit_switches_between_60_and_80_percent_at_8_gib() {
+        let eight_gib = 8u64 << 30;
+        assert_eq!(place_limit(eight_gib), eight_gib / 10 * 6);
+        assert_eq!(place_limit(eight_gib + 1), (eight_gib + 1) / 10 * 8);
+        assert_eq!(place_limit(12u64 << 30), (12u64 << 30) / 10 * 8);
+    }
 }
