@@ -71,6 +71,7 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.effects", &["depth_of_field", "vignette", "aim_vignette", "dark_edges"]),
             ("look.section.language", &["language"]),
             ("look.section.output", &["+stretch"]),
             ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
@@ -1620,6 +1621,29 @@ mod tests {
         assert_eq!(untested_tab("water_quality"), 3);
         assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn every_key_of_the_layout_is_a_picture_option_or_a_row_of_its_own() {
+        use larp_game::settings::{Page, SETTINGS};
+        for (tab, sections) in LAYOUT {
+            // (a title with no text would show its key)
+            assert!(larp_core::i18n::lookup(tab).is_some(), "{tab}");
+            for (section, keys) in *sections {
+                assert!(larp_core::i18n::lookup(section).is_some(), "{tab}: {section}");
+                for key in *keys {
+                    if key.starts_with('*') {
+                        continue;
+                    }
+                    if let Some(start) = key.strip_prefix('+') {
+                        assert!(super::super::extra::start(start).is_some(), "{tab} {section}: {key}");
+                    } else {
+                        let def = SETTINGS.iter().find(|s| s.key == *key);
+                        assert!(def.is_some_and(|s| s.page == Page::Picture), "{tab} {section}: {key}");
+                    }
+                }
+            }
+        }
     }
 
     fn sample(ask_reset: bool) -> View {
