@@ -376,6 +376,13 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         for line in larp_hle::dlssfg::prepare() {
             println!("dlss           {line}");
         }
+        let data_dir = larp_hle::runtime::title()
+            .settings_file()
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf);
+        println!("dlss 5         {}", larp_hle::dlssnr::prepare(data_dir.as_deref()));
     }
     Ok(())
 }

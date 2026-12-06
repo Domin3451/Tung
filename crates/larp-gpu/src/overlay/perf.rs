@@ -362,6 +362,9 @@ mod sampler {
             if !busy.is_nan() {
                 rows.push(line("GPU", format!("{busy:.0}%  {copied:.0} MB/frame"), Tone::Value));
             }
+            if let Some(nr) = crate::dlssnr::perf_line() {
+                rows.push(line("DLSS 5", nr, Tone::Value));
+            }
             // Memory: the process's private memory in the PC's physical
             // memory (`crate::host::private_resident`); the card's own memory in
             // use, the target the layer aims to stay under

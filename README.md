@@ -24,6 +24,7 @@ developer or publisher.
 | **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
+| **[DLSS 5 Neural Rendering (`DLSS-NR`)](docs/dlss5.md)** | Opt-in NGX Feature 18 setup (RTX 50 official & RTX 40/30/20 `openNR`), `F10 -> DLSS 5`, `F11` / `Ctrl+F11` live A/B split, `dlss5.ini` hot-reload |
 
 ---
 
@@ -106,6 +107,7 @@ Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into 
 - **Display Mode, Refresh Rate & Dark Title Bar** (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`, `LARP_DISPLAY_REFRESH=<Hz>`, `LARP_DARK_TITLE=auto|1|0`).
 - **Live Exposure / Brightness Slider (`LARP_EXPOSURE` + `F10` Menu)** (`-2.0` to `+2.0` EV live).
 - **Native HDR10 Output (`LARP_HDR=1`)** (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
+- **Opt-in Native DLSS 5 Neural Rendering (`DLSS-NR`, `F10 -> DLSS 5`, `F11`)** — post-tonemap, pre-HUD, pre-FG NGX Feature 18 integration supporting official RTX 50 NGX and user-supplied `openNR` `compat-fp16-310.9.16` DLLs with SHA-256 verification, live `F10`/`dlss5.ini` tuning, `Ctrl+F11` split-screen A/B comparison, and `F9` GPU timing ([guide](docs/dlss5.md)).
 - **Startup Hardware & Driver Advisor** + **One-Click Log Packager (`larp zip-logs`)** + **DirectStorage & Preload Thread Tuning** (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_STAGING_MB`, `LARP_PRELOAD_THREADS`).
 
 ---

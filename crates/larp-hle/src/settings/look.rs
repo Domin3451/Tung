@@ -100,6 +100,24 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         ],
     ),
     (
+        "look.tab.dlss5",
+        &[
+            ("look.section.dlss5_core", &["dlss_nr", "dlss_nr_preset", "dlss_nr_style", "dlss_nr_passes", "dlss_nr_split"]),
+            (
+                "look.section.dlss5_appearance",
+                &[
+                    "dlss_nr_intensity",
+                    "dlss_nr_local_tone",
+                    "dlss_nr_local_structure",
+                    "dlss_nr_auto_mask",
+                    "dlss_nr_skin_structure",
+                    "dlss_nr_mask_blend",
+                ],
+            ),
+            ("look.section.dlss5_guides", &["dlss_nr_blend", "dlss_nr_depth", "dlss_nr_mvec"]),
+        ],
+    ),
+    (
         "look.tab.frames",
         &[
             ("look.section.generation", &["frame_generation", "frame_generator"]),
