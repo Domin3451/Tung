@@ -131,7 +131,7 @@ fn trigger_mode_override() -> Option<&'static str> {
 }
 
 /// Optional DualSense lightbar override via `LARP_DS_LIGHTBAR`
-/// (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`).
+/// (`#RRGGBB`, `RRGGBB`, `red`, `amber`, `magenta`, `white`, `off`).
 pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
     static LIGHTBAR: std::sync::LazyLock<Option<[u8; 3]>> = std::sync::LazyLock::new(|| {
         let raw = std::env::var("LARP_DS_LIGHTBAR").ok()?;
@@ -142,6 +142,10 @@ pub(super) fn configured_lightbar() -> Option<[u8; 3]> {
 
 fn parse_lightbar_color(raw: &str) -> Option<[u8; 3]> {
     let s = raw.trim();
+    // `off` is a black light bar, which the pad shows as unlit.
+    if s.eq_ignore_ascii_case("off") {
+        return Some([0, 0, 0]);
+    }
     if s.eq_ignore_ascii_case("red") {
         return Some(title_presets::LIGHTBAR_RED);
     }
@@ -1832,6 +1836,29 @@ mod tests {
         );
         assert_eq!(bt[4] & 0x04, 0x04);
         assert_eq!(&bt[47..50], &[0xFF, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn lightbar_off_sends_a_dark_lightbar() {
+        // `LARP_DS_LIGHTBAR=off` is documented; it must turn the light bar
+        // off, not fall back to leaving it as the pad shows it.
+        assert_eq!(parse_lightbar_color("off"), Some([0, 0, 0]));
+        assert_eq!(parse_lightbar_color(" OFF "), Some([0, 0, 0]));
+        assert_eq!(parse_lightbar_color("FF0080"), Some([0xFF, 0x00, 0x80]));
+        assert_eq!(parse_lightbar_color("#00ff00"), Some([0x00, 0xFF, 0x00]));
+        assert_eq!(parse_lightbar_color("nope"), None);
+
+        let usb = rumble_report_with_lightbar(
+            Sony::DualSense,
+            false,
+            48,
+            0,
+            0,
+            Triggers::default(),
+            parse_lightbar_color("off"),
+        );
+        assert_eq!(usb[2] & 0x04, 0x04);
+        assert_eq!(&usb[45..48], &[0, 0, 0]);
     }
 
     #[test]
