@@ -699,6 +699,124 @@ fn castable_supported() -> bool {
     })
 }
 
+/// What [`host_texture`] makes of a texture for the castable path: the
+/// order of [`castable_path`]'s tests is the order it asks them in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CastablePath {
+    /// No sRGB format (29/91/93) with unordered access: not counted.
+    NotSrgb,
+    /// One, without `LARP_CASTABLE_FORMATS=1`: counted as seen only.
+    Off,
+    /// Left typeless: a member of the alias pool (`at != 0`).
+    Pool,
+    /// Left typeless: a texture the title placed (`texheap`, no list).
+    Placed,
+    /// Left typeless: the driver refused an earlier one.
+    AfterRefusal,
+    /// Left typeless: the host lacks relaxed casting or enhanced barriers.
+    Unsupported,
+    /// Asked for typed linear with the sRGB cast list.
+    Ask,
+}
+
+/// The castable path of a texture of host format `probe` (before the
+/// typeless fallback) and resource `flags`, `at` its address in the alias
+/// pool (0: none), `has_title` for a title's object (not one placed in a
+/// heap), `on` for `LARP_CASTABLE_FORMATS=1`, `refused` once the driver
+/// refused one; `supported` (asked last, and only if all else allows:
+/// it asks the host once) for [`castable_supported`].
+fn castable_path(
+    probe: u32,
+    flags: u32,
+    at: usize,
+    has_title: bool,
+    on: bool,
+    refused: bool,
+    supported: impl FnOnce() -> bool,
+) -> CastablePath {
+    const UNORDERED: u32 = 4;
+    if flags & UNORDERED == 0 || castable_formats_for(probe).is_none() {
+        CastablePath::NotSrgb
+    } else if !on {
+        CastablePath::Off
+    } else if at != 0 {
+        CastablePath::Pool
+    } else if !has_title {
+        CastablePath::Placed
+    } else if refused {
+        CastablePath::AfterRefusal
+    } else if !supported() {
+        CastablePath::Unsupported
+    } else {
+        CastablePath::Ask
+    }
+}
+
+/// Counts of the castable path, since the start ([`castable_report`]).
+#[derive(Clone, Copy)]
+enum Srgb {
+    /// sRGB textures with unordered access, every path.
+    Seen,
+    Pool,
+    Placed,
+    AfterRefusal,
+    Unsupported,
+    /// Asked for and refused (made typeless instead).
+    Refused,
+    /// Made castable; of them alive, and their bytes.
+    Made,
+    Alive,
+    AliveBytes,
+}
+const SRGB_COUNTS: usize = 9;
+static SRGB_COUNT: [std::sync::atomic::AtomicU64; SRGB_COUNTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; SRGB_COUNTS];
+
+fn srgb_add(n: Srgb, by: u64) {
+    SRGB_COUNT[n as usize].fetch_add(by, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn srgb_sub(n: Srgb, by: u64) {
+    SRGB_COUNT[n as usize].fetch_sub(by, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The `castable sRGB:` line of the report, when its counts changed since
+/// the last one written: how many sRGB textures with unordered access the
+/// castable path (`LARP_CASTABLE_FORMATS=1`) took, and why the rest stayed
+/// typeless. Without the switch only those seen.
+pub(crate) fn castable_report() {
+    static LAST: std::sync::Mutex<[u64; SRGB_COUNTS]> = std::sync::Mutex::new([0; SRGB_COUNTS]);
+    let c: [u64; SRGB_COUNTS] = std::array::from_fn(|i| SRGB_COUNT[i].load(std::sync::atomic::Ordering::Relaxed));
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == c {
+            return;
+        }
+        *last = c;
+    }
+    let at = |n: Srgb| c[n as usize];
+    if !castable_formats() {
+        tracing::info!(
+            "castable sRGB: off (LARP_CASTABLE_FORMATS unset); sRGB textures with unordered access seen {}",
+            at(Srgb::Seen)
+        );
+        return;
+    }
+    tracing::info!(
+        "castable sRGB: seen {}, made castable {} (alive {}, {:.1} MB), refused by the driver {}; left typeless: alias \
+         pool {}, placed in a heap {}, host unsupported {}, after a refusal {}",
+        at(Srgb::Seen),
+        at(Srgb::Made),
+        at(Srgb::Alive),
+        at(Srgb::AliveBytes) as f64 / 1e6,
+        at(Srgb::Refused),
+        at(Srgb::Pool),
+        at(Srgb::Placed),
+        at(Srgb::Unsupported),
+        at(Srgb::AfterRefusal),
+    );
+}
+
 /// The format a view of a title texture must name when its host copy is
 /// typeless (see [`DEPTH_FORMATS`], [`SRGB`]): the title's own; `None` if
 /// the host copy is typed.
@@ -1230,6 +1348,10 @@ pub(crate) struct HostTexture {
     /// A view in one of [`HostTexture::casts`] was made of it
     /// ([`cast_at`]): counted while it lives.
     cast_viewed: std::sync::atomic::AtomicBool,
+    /// Made typed linear with its sRGB format in the cast list
+    /// (`LARP_CASTABLE_FORMATS=1`, [`host_texture`]): counted while it
+    /// lives ([`castable_report`]).
+    castable_srgb: bool,
     /// For a texture of the layer's own, which no barrier of the title's
     /// is passed to: the legacy state it is in whenever no command of a
     /// list is using it otherwise. A list that needs another state for a
@@ -1632,7 +1754,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             Backing::Address(at) if !r.host.placed.load(Relaxed) => at as usize,
             _ => 0,
         };
-        let Some((texture, casts, made_layout)) =
+        let Some((texture, casts, made_layout, castable_srgb)) =
             host_texture(&r.desc, layout, clear, Some(&r.host.casts), at)
         else {
             r.host.refused.store(true, Relaxed);
@@ -1670,6 +1792,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             add(N::Alive, 1);
             add(N::AliveBytes, host.bytes);
             host.casts = casts;
+        }
+        if castable_srgb {
+            srgb_add(Srgb::Alive, 1);
+            srgb_add(Srgb::AliveBytes, host.bytes);
+            host.castable_srgb = true;
         }
         COPIES_MADE.fetch_add(1, Relaxed);
         let host = std::sync::Arc::new(host);
@@ -1965,6 +2092,7 @@ impl HostTexture {
             list_wrote: std::sync::atomic::AtomicBool::new(false),
             casts: Box::default(),
             cast_viewed: std::sync::atomic::AtomicBool::new(false),
+            castable_srgb: false,
             rest: None,
         }
     }
@@ -2111,6 +2239,10 @@ impl Drop for HostTexture {
             if self.cast_viewed.load(Relaxed) {
                 sub(N::AliveViewed, 1);
             }
+        }
+        if self.castable_srgb {
+            srgb_sub(Srgb::Alive, 1);
+            srgb_sub(Srgb::AliveBytes, self.bytes);
         }
     }
 }
@@ -2266,7 +2398,8 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
 /// memory is the layer's own, placed in a heap in legacy state `state`.
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
-/// memory (`crate::poolheap`), else and otherwise committed.
+/// memory (`crate::poolheap`), else and otherwise committed. Last, whether
+/// it was made a castable sRGB copy ([`castable_path`]).
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2277,6 +2410,7 @@ fn host_texture(
     windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     Box<[u32]>,
     u32,
+    bool,
 )> {
     // (The description it is made with: [`host_desc`].)
     use windows::Win32::Graphics::Direct3D12::*;
@@ -2307,15 +2441,26 @@ fn host_texture(
         }
         f
     };
-    let castable = (d.flags & UNORDERED != 0)
-        .then(|| castable_formats_for(probe))
-        .flatten()
-        .filter(|_| {
-            at == 0
-                && title.is_some()
-                && !CASTABLE_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
-                && castable_supported()
-        });
+    let path = castable_path(
+        probe,
+        d.flags,
+        at,
+        title.is_some(),
+        castable_formats(),
+        CASTABLE_REFUSED.load(std::sync::atomic::Ordering::Relaxed),
+        castable_supported,
+    );
+    if path != CastablePath::NotSrgb {
+        srgb_add(Srgb::Seen, 1);
+    }
+    match path {
+        CastablePath::Pool => srgb_add(Srgb::Pool, 1),
+        CastablePath::Placed => srgb_add(Srgb::Placed, 1),
+        CastablePath::AfterRefusal => srgb_add(Srgb::AfterRefusal, 1),
+        CastablePath::Unsupported => srgb_add(Srgb::Unsupported, 1),
+        CastablePath::NotSrgb | CastablePath::Off | CastablePath::Ask => {}
+    }
+    let castable = (path == CastablePath::Ask).then(|| castable_formats_for(probe)).flatten();
     // The legacy typeless copy, for the fallback when the driver refuses
     // the cast list.
     let legacy = d;
@@ -2370,7 +2515,7 @@ fn host_texture(
         let texture = crate::texheap::texture(host, (&raw const d).cast(), legacy)?;
         name(&texture, false, &d);
         crate::host::note_texture(what, &texture);
-        return Some((texture, Box::default(), state));
+        return Some((texture, Box::default(), state, false));
     };
     let device = host.device10()?;
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
@@ -2476,7 +2621,11 @@ fn host_texture(
         if castable.is_some() { castable_clear.as_ref() } else { clear_value.as_ref() },
         &d,
     );
+    // Whether it is made castable: asked for and not refused.
+    let mut castable_made = castable.is_some();
     if castable.is_some() && !matches!(made, Ok(Some(_))) {
+        castable_made = false;
+        srgb_add(Srgb::Refused, 1);
         // Once refused, no later texture asks again (each would be made
         // twice).
         if !CASTABLE_REFUSED.swap(true, std::sync::atomic::Ordering::Relaxed) {
@@ -2517,7 +2666,8 @@ fn host_texture(
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
             }
-            if castable.is_some() && !CASTABLE_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+            if castable_made {
+                srgb_add(Srgb::Made, 1);
                 static SAID: std::sync::Once = std::sync::Once::new();
                 SAID.call_once(|| {
                     tracing::info!(desc = ?d, ?casts, "first castable sRGB host texture made (LARP_CASTABLE_FORMATS=1)");
@@ -2525,7 +2675,7 @@ fn host_texture(
             }
             name(&t, !casts.is_empty(), &d);
             crate::host::note_texture(what, &t);
-            Some((t, casts.into_boxed_slice(), commit_layout))
+            Some((t, casts.into_boxed_slice(), commit_layout, castable_made))
         }
         made => {
             tracing::warn!(error = ?made.err(), desc = ?d, layout = commit_layout, "no host texture");
@@ -3182,7 +3332,7 @@ pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Gr
     const COPY_DEST: u32 = 0x400;
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _)| t)
+    host_texture(&d, COPY_DEST, std::ptr::null(), None, 0).map(|(t, _, _, _)| t)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3597,5 +3747,30 @@ mod castable_tests {
             flags: 4,
         };
         assert_eq!(host_desc(&desc).format, family(29));
+    }
+
+    #[test]
+    fn castable_path_takes_each_branch_in_host_textures_order() {
+        use CastablePath::*;
+        const UNORDERED: u32 = 4;
+        const TARGET: u32 = 1;
+        let never = || -> bool { panic!("supported asked") };
+        // Not sRGB, or no unordered access: not counted, nothing asked.
+        for f in [28, 87, 88, 30, 0] {
+            assert_eq!(castable_path(f, UNORDERED, 0, true, true, false, never), NotSrgb);
+        }
+        for f in [29, 91, 93] {
+            assert_eq!(castable_path(f, TARGET, 0, true, true, false, never), NotSrgb);
+            // The switch off: only seen, whatever else holds.
+            assert_eq!(castable_path(f, UNORDERED, 0, true, false, false, never), Off);
+            assert_eq!(castable_path(f, UNORDERED, 0x1000, false, false, true, never), Off);
+            // The switch on, in the order the tests are asked.
+            assert_eq!(castable_path(f, UNORDERED, 0x1000, true, true, false, never), Pool);
+            assert_eq!(castable_path(f, UNORDERED, 0x1000, false, true, true, never), Pool);
+            assert_eq!(castable_path(f, UNORDERED, 0, false, true, true, never), Placed);
+            assert_eq!(castable_path(f, UNORDERED, 0, true, true, true, never), AfterRefusal);
+            assert_eq!(castable_path(f, UNORDERED, 0, true, true, false, || false), Unsupported);
+            assert_eq!(castable_path(f, UNORDERED | TARGET, 0, true, true, false, || true), Ask);
+        }
     }
 }
