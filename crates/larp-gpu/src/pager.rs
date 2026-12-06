@@ -979,23 +979,104 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// The shortest time between two INFO lines of refused hand-outs.
+const REFUSALS_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hand-outs refused since the last INFO line about them, so a pool held at
+/// its budget shows in the log of every build (the frame line below is DEBUG
+/// only) without a line each frame (#375).
+struct Refusals {
+    /// When the last line was said; `None` before the first.
+    said: Option<std::time::Instant>,
+    budget: u64,
+    room: u64,
+}
+
+impl Refusals {
+    const fn new() -> Self {
+        Self {
+            said: None,
+            budget: 0,
+            room: 0,
+        }
+    }
+
+    /// Adds the refusals of one report. Returns the refusals to say now (for
+    /// the budget, for room in the arena) and the time since the last line
+    /// (`None` for the first), at most once a [`REFUSALS_EVERY`]; the counts
+    /// start again from zero once said.
+    fn note(
+        &mut self,
+        now: std::time::Instant,
+        budget: u64,
+        room: u64,
+    ) -> Option<(u64, u64, Option<std::time::Duration>)> {
+        self.budget += budget;
+        self.room += room;
+        if self.budget == 0 && self.room == 0 {
+            return None;
+        }
+        let since = self.said.map(|s| now.saturating_duration_since(s));
+        if since.is_some_and(|d| d < REFUSALS_EVERY) {
+            return None;
+        }
+        self.said = Some(now);
+        Some((
+            std::mem::take(&mut self.budget),
+            std::mem::take(&mut self.room),
+            since,
+        ))
+    }
+}
+
+static REFUSALS: Mutex<Refusals> = Mutex::new(Refusals::new());
+
+/// The title's streamed pool's use and budget, in bytes.
+fn title_use() -> (u64, u64) {
+    let t = title();
+    // SAFETY: the title's counters, eight bytes each in its image; read
+    // without its lock, for the log.
+    unsafe {
+        (
+            (t.used as *const u64).read_volatile(),
+            (t.budget as *const u64).read_volatile(),
+        )
+    }
+}
+
 /// The allocator's frame line, in every build, beside the line of changes
 /// of title memory's mapping (`crate::host`).
 pub(crate) fn line(frames: f64) {
     if ARENA[1].load(Relaxed) == 0 {
         return;
     }
-    let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
+    let n: [u64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed));
+    let c: [f64; COUNTS] = n.map(|n| n as f64 / frames);
+    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let said = REFUSALS.lock().unwrap_or_else(|e| e.into_inner()).note(
+        std::time::Instant::now(),
+        n[REFUSED_BUDGET],
+        n[REFUSED_ROOM],
+    );
+    if let Some((for_budget, for_room, since)) = said {
+        let (used, budget) = title_use();
+        let since = since.map_or_else(
+            || "since the start".to_owned(),
+            |d| format!("in the last {} s", d.as_secs()),
+        );
+        tracing::info!(
+            "streamed memory: {for_budget} hand-outs refused for the title's budget and {for_room} for room in the \
+             arena {since} (in use {:.1} MB of a {:.1} MB budget); the title may show lower-detail or missing \
+             streamed models and textures until it has room (--stream-budget sets the budget)",
+            mb(used),
+            mb(budget),
+        );
+    }
     // The registry walk and allocator lock below are only for the debug
     // line. Do not stop a title present or streaming worker for a hidden line.
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
     let (counted, resting) = state().as_ref().map_or((0, 0), |s| (s.counted, s.resting.len()));
-    let t = title();
-    // SAFETY: the title's counters, eight bytes each in its image; read
-    // without its lock, for the log.
-    let (used, budget) =
-        unsafe { ((t.used as *const u64).read_volatile(), (t.budget as *const u64).read_volatile()) };
-    let mb = |b: u64| b as f64 / (1 << 20) as f64;
+    let (used, budget) = title_use();
     let (textures, texture_bytes, texture_pages) =
         crate::texevents::placed_in(ARENA[0].load(Relaxed) as u64, ARENA[1].load(Relaxed) as u64);
     tracing::debug!(
@@ -1041,4 +1122,42 @@ pub(crate) fn line(frames: f64) {
         mb(crate::mips::given_up_bytes()),
         BREACHES.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{REFUSALS_EVERY, Refusals};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn refusals_quiet_until_a_hand_out_is_refused() {
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        assert_eq!(r.note(t0, 0, 0), None);
+        assert_eq!(r.note(t0 + Duration::from_secs(600), 0, 0), None);
+    }
+
+    #[test]
+    fn first_refusal_said_at_once_then_at_most_once_a_period() {
+        let mut r = Refusals::new();
+        let t0 = Instant::now();
+        assert_eq!(r.note(t0, 3, 1), Some((3, 1, None)));
+        // Within the period: counted, not said.
+        assert_eq!(r.note(t0 + Duration::from_secs(1), 5, 0), None);
+        assert_eq!(
+            r.note(t0 + REFUSALS_EVERY - Duration::from_millis(1), 2, 4),
+            None
+        );
+        // At the period: the sum since the last line, and the time since it.
+        assert_eq!(
+            r.note(t0 + REFUSALS_EVERY, 0, 0),
+            Some((7, 4, Some(REFUSALS_EVERY)))
+        );
+        // Counts start again from zero.
+        assert_eq!(r.note(t0 + 3 * REFUSALS_EVERY, 0, 0), None);
+        assert_eq!(
+            r.note(t0 + 3 * REFUSALS_EVERY, 0, 2),
+            Some((0, 2, Some(2 * REFUSALS_EVERY)))
+        );
+    }
 }
