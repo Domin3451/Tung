@@ -18,7 +18,162 @@
 //! frame line's per-second figures ([`second`]) and the system's memory
 //! queries; no lock of the submission path is taken.
 
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
+
+const UNREAD_U8: u8 = u8::MAX;
+const STYLE_DARNER: u8 = 1;
+
+/// Screen placement options for the F9 performance panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PerfPosition {
+    #[default]
+    TopLeft = 0,
+    TopCenter = 1,
+    TopRight = 2,
+    BottomLeft = 3,
+    BottomCenter = 4,
+    BottomRight = 5,
+}
+
+impl PerfPosition {
+    pub const ALL: [PerfPosition; 6] = [
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::TopCenter,
+            2 => Self::TopRight,
+            3 => Self::BottomLeft,
+            4 => Self::BottomCenter,
+            5 => Self::BottomRight,
+            _ => Self::TopLeft,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top-left",
+            Self::TopCenter => "top-center",
+            Self::TopRight => "top-right",
+            Self::BottomLeft => "bottom-left",
+            Self::BottomCenter => "bottom-center",
+            Self::BottomRight => "bottom-right",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top-left" | "top_left" | "tl" => Some(Self::TopLeft),
+            "top-center" | "top_center" | "tc" => Some(Self::TopCenter),
+            "top-right" | "top_right" | "tr" => Some(Self::TopRight),
+            "bottom-left" | "bottom_left" | "bl" => Some(Self::BottomLeft),
+            "bottom-center" | "bottom_center" | "bc" => Some(Self::BottomCenter),
+            "bottom-right" | "bottom_right" | "br" => Some(Self::BottomRight),
+            _ => None,
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::TopLeft => "look.perf_pos.top_left",
+            Self::TopCenter => "look.perf_pos.top_center",
+            Self::TopRight => "look.perf_pos.top_right",
+            Self::BottomLeft => "look.perf_pos.bottom_left",
+            Self::BottomCenter => "look.perf_pos.bottom_center",
+            Self::BottomRight => "look.perf_pos.bottom_right",
+        }
+    }
+}
+
+/// Visual style options for the F9 performance panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PerfStyle {
+    #[default]
+    Classic = 0,
+    Darner = STYLE_DARNER,
+}
+
+impl PerfStyle {
+    pub const ALL: [PerfStyle; 2] = [Self::Classic, Self::Darner];
+
+    pub fn from_u8(v: u8) -> Self {
+        if v == STYLE_DARNER { Self::Darner } else { Self::Classic }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Classic => "classic",
+            Self::Darner => "darner",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "classic" | "default" => Some(Self::Classic),
+            "darner" | "new" => Some(Self::Darner),
+            _ => None,
+        }
+    }
+
+    pub fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Classic => "look.perf_style.classic",
+            Self::Darner => "look.perf_style.darner",
+        }
+    }
+}
+
+static STYLE: AtomicU8 = AtomicU8::new(UNREAD_U8);
+static POSITION: AtomicU8 = AtomicU8::new(UNREAD_U8);
+
+pub fn style() -> PerfStyle {
+    let raw = STYLE.load(Ordering::Acquire);
+    if raw != UNREAD_U8 {
+        return PerfStyle::from_u8(raw);
+    }
+    let parsed = std::env::var("LARP_PERF_STYLE")
+        .ok()
+        .and_then(|v| PerfStyle::parse(&v))
+        .unwrap_or_default();
+    let _ = STYLE.compare_exchange(UNREAD_U8, parsed as u8, Ordering::AcqRel, Ordering::Acquire);
+    PerfStyle::from_u8(STYLE.load(Ordering::Acquire))
+}
+
+pub fn set_style(style: PerfStyle) {
+    STYLE.store(style as u8, Ordering::Release);
+    if toggles() % 2 == 1 {
+        let held = sampler::lock();
+        if let Some(s) = held.as_ref() {
+            s.show();
+        }
+    }
+}
+
+pub fn position() -> PerfPosition {
+    let raw = POSITION.load(Ordering::Acquire);
+    if raw != UNREAD_U8 {
+        return PerfPosition::from_u8(raw);
+    }
+    let parsed = std::env::var("LARP_PERF_POSITION")
+        .ok()
+        .and_then(|v| PerfPosition::parse(&v))
+        .unwrap_or_default();
+    let _ = POSITION.compare_exchange(UNREAD_U8, parsed as u8, Ordering::AcqRel, Ordering::Acquire);
+    PerfPosition::from_u8(POSITION.load(Ordering::Acquire))
+}
+
+pub fn set_position(pos: PerfPosition) {
+    POSITION.store(pos as u8, Ordering::Release);
+}
 
 /// Toggles of the panel so far, odd while it shows; [`UNREAD`] until the
 /// environment was read.
@@ -94,7 +249,6 @@ mod sampler {
     /// The samples of the presents' count the presented rate is over (the
     /// last second's, at [`REFRESH`]).
     const PRESENT_SAMPLES: usize = 5;
-
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
         /// The [`TOGGLES`] it was started at: shown again, it starts anew.
@@ -162,7 +316,7 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        super::super::show_in_corner(s.panel());
+        s.show();
     }
 
     fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
@@ -237,20 +391,15 @@ mod sampler {
     /// A pool with less than this on the card has no row of its own.
     const ROW_LEAST: u64 = 64 << 20;
 
-    /// The card's memory by the layer's pools, under the `VRAM` row: a bar
-    /// of the pools and the free space of the layer's heaps stacked,
-    /// largest first, and the memory no pool names after them, on a scale
-    /// whose whole width is the larger of `budget` and `used` (or of what
-    /// the pools hold), with a mark at the budget; then, largest first, a
-    /// row for each of these of [`ROW_LEAST`] or more, its name in its
-    /// colour and its size, with a bar of its share of the same scale
-    /// under it; the smaller ones, whatever they are, in one row.
     fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
         let a = crate::hostmem::now();
-        let mut parts: Vec<(&str, u64, [u8; 3])> =
-            a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
+        let mut parts: Vec<(String, u64, [u8; 3])> = a
+            .largest(Place::Card)
+            .into_iter()
+            .map(|(p, bytes)| (p.name().to_owned(), bytes, colour(p)))
+            .collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push((larp_core::i18n::text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
+            parts.push((larp_core::i18n::text("perf.heaps_free").to_owned(), a.free[Place::Card as usize], FREE));
         }
         parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
         let named = a.total(Place::Card);
@@ -261,16 +410,20 @@ mod sampler {
             band: Band::Meter { parts, mark, thick },
             spans: Vec::new(),
         };
-        let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
+        let stacked = parts
+            .iter()
+            .map(|(_, bytes, c)| (share(*bytes), *c))
+            .chain([(share(unnamed), UNNAMED)])
+            .collect();
         rows.push(meter(stacked, Some(share(budget)), 4));
         if unnamed > 0 {
             let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, (larp_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
+            parts.insert(at, (larp_core::i18n::text("perf.unnamed_vram").to_owned(), unnamed, UNNAMED));
         }
         let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
         parts.retain(|p| p.1 >= ROW_LEAST);
         if small > 0 {
-            parts.push((larp_core::i18n::text("perf.smaller_pools"), small, OTHER));
+            parts.push((larp_core::i18n::text("perf.smaller_pools").to_owned(), small, OTHER));
         }
         for (name, bytes, c) in parts {
             // The remainder's name in the panel's dim tone: its colour is
@@ -283,6 +436,28 @@ mod sampler {
     }
 
     impl Sampler {
+        fn rate_window(&self) -> (u32, f32) {
+            let (mut n, mut sum) = (0u32, 0.0f32);
+            for &ms in self.times.iter().rev() {
+                if sum >= RATE_OVER_MS {
+                    break;
+                }
+                (n, sum) = (n + 1, sum + ms);
+            }
+            (n, sum)
+        }
+
+        pub(super) fn show(&self) {
+            let panel = self.panel();
+            if super::style() == super::PerfStyle::Darner {
+                let panel = super::Arc::new(panel);
+                super::super::show_in_corner_painted(super::Arc::new(move |w, h| {
+                    super::super::perf_darner::paint(&panel, w, h)
+                }));
+            } else {
+                super::super::show_in_corner(panel);
+            }
+        }
         fn panel(&self) -> Panel {
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
@@ -294,13 +469,7 @@ mod sampler {
                 }
                 _ => None,
             };
-            let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
-                if sum >= RATE_OVER_MS {
-                    break;
-                }
-                (n, sum) = (n + 1, sum + ms);
-            }
+            let (n, sum) = self.rate_window();
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
@@ -397,5 +566,47 @@ mod sampler {
             }
             Panel { columns: COLUMNS, rows }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn perf_position_parse_and_roundtrip() {
+        for pos in PerfPosition::ALL {
+            assert_eq!(PerfPosition::parse(pos.as_str()), Some(pos));
+            assert!(!pos.i18n_key().is_empty());
+        }
+        assert_eq!(PerfPosition::parse("TR"), Some(PerfPosition::TopRight));
+        assert_eq!(PerfPosition::parse("bottom_center"), Some(PerfPosition::BottomCenter));
+        assert_eq!(PerfPosition::parse("unknown"), None);
+    }
+
+    #[test]
+    fn perf_style_parse_and_roundtrip() {
+        for s in PerfStyle::ALL {
+            assert_eq!(PerfStyle::parse(s.as_str()), Some(s));
+            assert!(!s.i18n_key().is_empty());
+        }
+        assert_eq!(PerfStyle::parse("new"), Some(PerfStyle::Darner));
+        assert_eq!(PerfStyle::parse("DEFAULT"), Some(PerfStyle::Classic));
+        assert_eq!(PerfStyle::parse("other"), None);
+    }
+
+    #[test]
+    fn place_corner_positions_and_bounds() {
+        let screen = (1920, 1080);
+        let box_sz = (300, 400);
+        let inset = 12;
+        assert_eq!(crate::overlay::place_corner(PerfPosition::TopLeft, box_sz, screen, inset), Some((12, 12)));
+        assert_eq!(crate::overlay::place_corner(PerfPosition::TopCenter, box_sz, screen, inset), Some((810, 12)));
+        assert_eq!(crate::overlay::place_corner(PerfPosition::TopRight, box_sz, screen, inset), Some((1608, 12)));
+        assert_eq!(crate::overlay::place_corner(PerfPosition::BottomLeft, box_sz, screen, inset), Some((12, 668)));
+        assert_eq!(crate::overlay::place_corner(PerfPosition::BottomCenter, box_sz, screen, inset), Some((810, 668)));
+        assert_eq!(crate::overlay::place_corner(PerfPosition::BottomRight, box_sz, screen, inset), Some((1608, 668)));
+        assert_eq!(crate::overlay::place_corner(PerfPosition::BottomRight, (300, 400), (310, 410), 20), Some((5, 5)));
+        assert_eq!(crate::overlay::place_corner(PerfPosition::TopLeft, (320, 400), (310, 500), 10), None);
     }
 }

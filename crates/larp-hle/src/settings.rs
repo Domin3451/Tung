@@ -600,6 +600,17 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    let menu_vals = menu_values(&path);
+    if std::env::var_os("LARP_PERF_STYLE").is_none_or(|v| v.is_empty())
+        && let Some(style) = menu_vals.get("perf_style").and_then(|v| larp_gpu::overlay::perf::PerfStyle::parse(v))
+    {
+        larp_gpu::overlay::perf::set_style(style);
+    }
+    if std::env::var_os("LARP_PERF_POSITION").is_none_or(|v| v.is_empty())
+        && let Some(pos) = menu_vals.get("perf_position").and_then(|v| larp_gpu::overlay::perf::PerfPosition::parse(v))
+    {
+        larp_gpu::overlay::perf::set_position(pos);
+    }
     *state() = Some(State {
         path,
         file,
