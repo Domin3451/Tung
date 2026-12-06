@@ -236,6 +236,62 @@ case "$GPU_VENDOR" in
     ;;
 esac
 
+# MAKO Renderer (optional; github.com/eugeniosegala/MAKO): frame generation
+# outside larp, in a Vulkan layer that is only in a process started through
+# MAKO's mako-launch. Used when a MAKO settings file for larp is there
+# (~/.config/larp/mako.toml, or LARP_MAKO_TOML; linux/mako.example.toml) and
+# mako-launch is found: larp.exe is then told where the file is
+# (LARP_MAKO_CONFIG) and sets the rate in it from the F10 menu's two frame
+# generators of MAKO's, each a profile of its own in that file: "mako" (MAKO's
+# own model, profile "Larp MAKO FG") and "lsfg" (Lossless Scaling's model from
+# your own Lossless.dll, profile "Larp LSFG"). MAKO takes its profile when the
+# game starts: the one of the generator the settings ask for is named to it
+# here. LARP_MAKO=0 leaves MAKO out.
+MAKO_LAUNCH=()
+MAKO_NOTE="not used (no MAKO settings file for larp)"
+MAKO_DIR=""
+MAKO_DLL_DIR=""
+MAKO_TOML="${LARP_MAKO_TOML:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/mako.toml}"
+mako_generator="${LARP_FRAME_GENERATOR:-}"
+if [[ -z "$mako_generator" ]]; then
+  # The frame generator saved by the F10 menu (settings.ini beside the saves).
+  mako_generator="$(sed -n 's/^[[:space:]]*frame_generator[[:space:]]*=[[:space:]]*\([A-Za-z0-9]*\).*/\1/p' "$LARP_LINUX_DATA"/data/*/settings.ini 2>/dev/null | head -n 1)"
+fi
+case "${mako_generator,,}" in
+  lsfg|6) mako_profile="Larp LSFG" ;;
+  *) mako_profile="Larp MAKO FG" ;;
+esac
+if [[ "${LARP_MAKO:-1}" == "0" ]]; then
+  MAKO_NOTE="off (LARP_MAKO=0)"
+elif [[ -f "$MAKO_TOML" ]]; then
+  MAKO_TOML="$(larp_abspath "$MAKO_TOML")"
+  MAKO_DIR="$(dirname "$MAKO_TOML")"
+  # Lossless.dll, where the file names one: its folder is shown to the
+  # container, which MAKO reads it from.
+  mako_dll="$(sed -n 's/^[[:space:]]*dll[[:space:]]*=[[:space:]]*"\(.*\)".*/\1/p' "$MAKO_TOML" | head -n 1)"
+  if [[ -n "$mako_dll" && -f "$mako_dll" ]]; then
+    MAKO_DLL_DIR="$(dirname "$mako_dll")"
+  fi
+  mako_launch="$(command -v mako-launch || true)"
+  if [[ -z "$mako_launch" && -x "$HOME/.local/bin/mako-launch" ]]; then
+    mako_launch="$HOME/.local/bin/mako-launch"
+  fi
+  if [[ -n "${ENABLE_MAKO:-}" ]]; then
+    # Already started through mako-launch: only larp.exe is told.
+    export LARP_MAKO_CONFIG="${LARP_MAKO_CONFIG:-$(larp_to_wine_path "${MAKO_CONFIG:-$MAKO_TOML}")}"
+    MAKO_NOTE="already under mako-launch (profile ${MAKO_PROFILE:-by its own matching}); settings in ${MAKO_CONFIG:-$MAKO_TOML}"
+  elif [[ -n "$mako_launch" ]]; then
+    export MAKO_CONFIG="$MAKO_TOML"
+    export MAKO_PROFILE="${MAKO_PROFILE:-$mako_profile}"
+    export LARP_MAKO_CONFIG="${LARP_MAKO_CONFIG:-$(larp_to_wine_path "$MAKO_TOML")}"
+    MAKO_LAUNCH=("$mako_launch")
+    MAKO_NOTE="through $mako_launch, profile \"$MAKO_PROFILE\"; settings in $MAKO_TOML"
+  else
+    MAKO_NOTE="not used ($MAKO_TOML is there, but mako-launch is not: install MAKO Renderer)"
+    printf 'warning: %s exists, but mako-launch was not found; starting without MAKO.\n' "$MAKO_TOML" >&2
+  fi
+fi
+
 PV_RW="$(larp_collect_pv_paths \
   "$REPO_ROOT" \
   "$GAME_DIR" \
@@ -243,6 +299,8 @@ PV_RW="$(larp_collect_pv_paths \
   "$LARP_LINUX_CACHE" \
   "$WINEPREFIX" \
   "$LARP_LINUX_DLSS_DIR" \
+  "$MAKO_DIR" \
+  "$MAKO_DLL_DIR" \
   "${dlss_symlinks[@]}")"
 if [[ -n "$PV_RW" ]]; then
   export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
@@ -281,6 +339,8 @@ LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
+MAKO:                         $MAKO_NOTE
+LARP_MAKO_CONFIG:             ${LARP_MAKO_CONFIG:-}
 EOF
   exit 0
 fi
@@ -325,7 +385,7 @@ if [[ "$NO_TAIL" -eq 0 ]]; then
 fi
 
 set +e
-umu-run cmd /c "$BATCH_WIN"
+${MAKO_LAUNCH[@]+"${MAKO_LAUNCH[@]}"} umu-run cmd /c "$BATCH_WIN"
 UMU_RC=$?
 set -e
 

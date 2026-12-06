@@ -1,0 +1,39 @@
+# MAKO Renderer's settings for larp: copy to ~/.config/larp/mako.toml.
+# With this file there and MAKO Renderer installed, linux/run.sh starts the
+# game through mako-launch with it (MAKO_CONFIG). The F10 menu has two frame
+# generators of MAKO's, and each is a profile of its own here:
+#   mako   profile "Larp MAKO FG": MAKO's own model
+#   lsfg   profile "Larp LSFG": Lossless Scaling's model, from your own
+#          Lossless.dll (name it under [global]; without it MAKO falls back to
+#          its own model)
+# MAKO takes its profile when the game starts: linux/run.sh names the one of
+# the generator the menu last saved. larp.exe sets the two live values of the
+# profile it runs (Frame generation: off, 2x, 3x, 4x) and switches the other
+# profile off:
+#   frame_generation_enabled   false is MAKO's 0x: the game's frames as they are
+#   multiplier                 the total output rate, 2 to 5
+# Everything else is yours, each profile on its own: edit it here, or with
+#   MAKO_CONFIG=~/.config/larp/mako.toml mako-ui
+# MAKO's reference: engine/docs/CONFIGURATION-REFERENCE.md in its repository
+# (github.com/eugeniosegala/MAKO).
+version = 2
+
+[global]
+allow_fp16 = true
+# dll = "/path/to/steamapps/common/Lossless Scaling/Lossless.dll"
+
+[[profile]]
+name = "Larp MAKO FG"
+active_in = ["larp.exe"]
+frame_generation_model = "mako-fg"
+frame_generation_provisioned = true
+frame_generation_enabled = false
+multiplier = 2
+
+[[profile]]
+name = "Larp LSFG"
+active_in = ["larp.exe"]
+frame_generation_model = "lossless-scaling"
+frame_generation_provisioned = true
+frame_generation_enabled = false
+multiplier = 2

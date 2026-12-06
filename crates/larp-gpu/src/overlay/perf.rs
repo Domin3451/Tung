@@ -294,6 +294,13 @@ mod sampler {
                 }
                 _ => None,
             };
+            // MAKO generates outside the layer, after the swap chain: what
+            // it shows is not among the presents counted here. In the
+            // brackets then: the title's rate times the rate MAKO itself
+            // says it runs at; and a row of its own, named for the entry
+            // asked for (MAKO or LSFG), says that rate, or why MAKO
+            // generates nothing.
+            let mako = if each == 0 { crate::mako::generating() } else { None };
             let (mut n, mut sum) = (0u32, 0.0f32);
             for &ms in self.times.iter().rev() {
                 if sum >= RATE_OVER_MS {
@@ -304,7 +311,12 @@ mod sampler {
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();
             if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+                let titles = n as f32 * 1000.0 / sum;
+                let rate = format!("{titles:.0}");
+                let shown = shown.or(match &mako {
+                    Some((_, Ok(more))) => Some(f64::from(titles) * f64::from(more + 1)),
+                    _ => None,
+                });
                 let mut after = rate.chars().count() as u16 * 2 + 1;
                 head.push(span(0, rate, Tone::Heading));
                 if let Some(shown) = shown {
@@ -320,6 +332,11 @@ mod sampler {
                 head.push(span(3, "fps", Tone::Dim));
             }
             let mut rows = vec![Row { band: Band::Head, spans: head }];
+            match &mako {
+                Some((entry, Ok(more))) => rows.push(line(entry.name(), format!("{}x, {more} generated", more + 1), Tone::Rgb(GENERATED))),
+                Some((entry, Err(why))) => rows.push(line(entry.name(), why.as_str(), Tone::Fixed)),
+                None => {}
+            }
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.

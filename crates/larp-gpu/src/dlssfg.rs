@@ -169,8 +169,31 @@ impl Generator {
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// The generator last given to [`ask_generator`]: 1 DLSS, 2 FSR, 3 MVFG,
-/// 4 DittoSR, 0 the default.
+/// 4 DittoSR, 5 MAKO, 6 LSFG, 0 the default.
 static ASKED_GENERATOR: AtomicU32 = AtomicU32::new(0);
+
+/// MAKO's two numbers as a generator asked for: its own model, and Lossless
+/// Scaling's, which it runs. They are none of [`Generator`]: MAKO generates
+/// outside the layer ([`crate::mako`]), from the frames the title presents,
+/// and while one of them is the one asked for the layer generates nothing
+/// itself.
+const MAKO: u32 = 5;
+const LSFG: u32 = 6;
+
+/// The entry of MAKO's that is the generator asked for.
+fn mako_asked() -> Option<crate::mako::Kind> {
+    match ASKED_GENERATOR.load(Relaxed) {
+        MAKO => Some(crate::mako::Kind::Mako),
+        LSFG => Some(crate::mako::Kind::Lsfg),
+        _ => None,
+    }
+}
+
+/// Gives MAKO its rate: the count asked for of the entry that is the
+/// generator asked for, else none (its 0x).
+fn tell_mako() {
+    crate::mako::ask(ASKED.load(Relaxed), mako_asked());
+}
 
 /// [`prepare`]'s findings by generator: the most frames it generates to one
 /// of the title's, or why it is not there.
@@ -240,25 +263,32 @@ pub fn offered() -> Result<(Generator, u32), String> {
 /// generated: `count` within what [`offered`] says, 0 where it offers none.
 pub fn ask(count: u32) -> u32 {
     ASKED.store(count.min(MOST_GENERATED), Relaxed);
+    tell_mako();
     wanted().1
 }
 
-/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR; `None`: the
-/// default, DLSS where it can generate, else FSR), from any thread at any
-/// time; taken at the title's next present.
+/// Asks for a generator (1 DLSS, 2 FSR, 3 MVFG, 4 DittoSR, 5 MAKO, 6 LSFG;
+/// `None`: the default, DLSS where it can generate, else FSR), from any
+/// thread at any time; taken at the title's next present (MAKO's two,
+/// outside the layer, within a quarter of a second, and from one of them to
+/// the other at the game's next start).
 pub fn ask_generator(which: Option<u32>) {
     ASKED_GENERATOR.store(
         match which {
-            Some(n @ (1..=4)) => n,
+            Some(n @ (1..=LSFG)) => n,
             _ => 0,
         },
         Relaxed,
     );
+    tell_mako();
 }
 
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    if mako_asked().is_some() {
+        return crate::mako::status(ASKED.load(Relaxed));
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -302,9 +332,10 @@ fn fsr_version() -> String {
     })
 }
 
-/// What was asked for.
+/// What was asked for of the layer's own generators: nothing while one of
+/// MAKO's is the generator asked for.
 fn asked() -> u32 {
-    ASKED.load(Relaxed)
+    if mako_asked().is_some() { 0 } else { ASKED.load(Relaxed) }
 }
 
 /// The generator asked for, and the count asked for within what it offers.
@@ -396,6 +427,14 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    lines.push(crate::mako::prepared());
+    if let Some(entry) = mako_asked() {
+        lines.push(format!(
+            "frame generation by MAKO ({}) is the one asked for ({} to each frame of the title): the layer's own stay off",
+            entry.name(),
+            ASKED.load(Relaxed)
+        ));
+    }
     lines
 }
 
