@@ -49,6 +49,16 @@ Both need build 1.0.2.1 (checked at start) and change nothing when left off.
 1. Copy [`docs/controls.example.ini`](controls.example.ini) into your main **`Larp\`** folder and rename it to **`controls.ini`** (next to `options.ini`).
 2. Edit any key or sensitivity value and restart the game.
 
+#### Direct 1:1 Mouse Camera (Optional)
+To use the direct 1:1 Raw Input camera on supported build `1.0.2.1`, set these options in `Larp\bin\launch.ps1`:
+
+```powershell
+$env:LARP_MOUSE_CAMERA = 'direct'
+$env:LARP_MOUSE_CAMERA_SENS = '0.0015'
+```
+
+`LARP_MOUSE_CAMERA` requires mouse/keyboard input and is disabled by `LARP_CONTROLS=pad`. Tune direct-camera sensitivity with `LARP_MOUSE_CAMERA_SENS`; the standard right-stick path uses `LARP_MOUSE_SENS` instead. See the [environment variables reference](environment-variables.md) for accepted values and defaults. These settings change camera response only, not windowed cursor confinement or mouse capture.
+
 ### Showing PC Key-Cap Button Prompts In-Game
 With `LARP_PROMPTS=auto` (the default) key caps are chosen at start when `LARP_CONTROLS=mnk` is set or no controller is connected. To force them anyway (for example with a pad plugged in), set in `Larp\bin\launch.ps1`:
 ```powershell
