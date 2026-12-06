@@ -1350,6 +1350,47 @@ pub(crate) fn ended_count() -> u64 {
     ENDED_COUNT.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Periodic sweeper: clears static shader-visible descriptor slots whose
+/// view-table entry was forgotten by [`forget`], writing a valid null SRV and
+/// retiring the pinned `ID3D12Resource` COM reference via `host::retire`.
+pub(crate) fn sweep_stale_kept() -> usize {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_ENDED: AtomicU64 = AtomicU64::new(0);
+
+    let ended = ENDED_COUNT.load(Ordering::Acquire);
+    if ended == LAST_ENDED.load(Ordering::Relaxed) {
+        return 0;
+    }
+    LAST_ENDED.store(ended, Ordering::Relaxed);
+
+    let generations: Vec<u32> = {
+        let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+        views.list.iter().map(|(_, g)| *g).collect()
+    };
+
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut cleared = 0usize;
+    for &(start, _, at) in heaps.iter() {
+        // SAFETY: SHADER_HEAPS read lock keeps every listed Heap alive until
+        // after we drop the guard.
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        let Some(step) = increment(heap.desc.kind) else {
+            continue;
+        };
+        cleared += host.sweep_stale_kept(start, u64::from(step), &generations);
+    }
+    if cleared > 0 {
+        tracing::debug!(cleared, "descriptor sweep: unpinned stale static kept slots");
+    }
+    cleared
+}
+
 /// The table entries whose views releases ended with counts in
 /// `(after, upto]`; `None` if the log no longer has them all.
 pub(crate) fn ended_in(after: u64, upto: u64) -> Option<Vec<u32>> {

@@ -139,6 +139,21 @@ pub(crate) struct HostHeap {
 /// bits), and not 0, which is a slot that shows nothing.
 const REMADE_AWAY: u64 = u32::MAX as u64;
 
+/// Whether a slot's `made` record names a `VIEWS` table entry whose generation
+/// has advanced since the slot was written (`descriptor::forget`).
+fn is_stale_table_made(made: u64, generations: &[u32]) -> bool {
+    if made == 0 || made == REMADE_AWAY {
+        return false;
+    }
+    let i = made as u32;
+    let generation = (made >> 32) as u32;
+    if (generation >> super::KIND_SHIFT) != 0 {
+        return false;
+    }
+    // Entries beyond our snapshot were created concurrently after it; treat as live.
+    generations.get(i as usize).is_some_and(|&current| current != generation)
+}
+
 /// Who makes a title slot's host slot ([`HostHeap::mirror_by`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum By {
@@ -1472,6 +1487,37 @@ impl HostHeap {
     pub(crate) fn make_null_for(&self, index: u32, view: &View) {
         null_for(view, self.cpu(index));
         self.set_shift(index, 0);
+    }
+
+    /// Replaces static title slots whose view-table entry has been forgotten
+    /// (`descriptor::forget`) with a valid null view and retires their pinned
+    /// `ID3D12Resource` COM references so released textures/buffers and freed
+    /// alias-pool heaps can be reclaimed from VRAM.
+    pub(super) fn sweep_stale_kept(&self, heap_start: u64, step: u64, generations: &[u32]) -> usize {
+        if self.sampler {
+            return 0;
+        }
+        let mut cleared = 0usize;
+        for index in 0..self.count {
+            let made = self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed);
+            if !is_stale_table_made(made, generations) {
+                continue;
+            }
+            let _guard = self.made_locks[(index as usize) & (MADE_STRIPES - 1)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != made {
+                continue;
+            }
+            self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
+            self.null_kind[index as usize].store(NULL_KIND_DEFAULT_SRV, std::sync::atomic::Ordering::Relaxed);
+            self.make_null(index);
+            self.note_buffer(index, None);
+            crate::texevents::not_shown(heap_start + u64::from(index) * step);
+            cleared += 1;
+        }
+        cleared
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
@@ -3841,6 +3887,33 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_table_made_matches_only_forgotten_table_entries() {
+        let gens = [1u32, 3u32, 5u32];
+        let pack = |i: u32, g: u32| u64::from(i) | (u64::from(g) << 32);
+
+        // Empty and REMADE_AWAY sentinels are never stale.
+        assert!(!is_stale_table_made(0, &gens));
+        assert!(!is_stale_table_made(REMADE_AWAY, &gens));
+
+        // Live table entries (generation matches) are not stale.
+        assert!(!is_stale_table_made(pack(0, 1), &gens));
+        assert!(!is_stale_table_made(pack(1, 3), &gens));
+
+        // Forgotten table entries (generation advanced) are stale.
+        assert!(is_stale_table_made(pack(1, 2), &gens));
+        assert!(is_stale_table_made(pack(2, 4), &gens));
+
+        // Entries created after the snapshot (out of bounds) are treated as live.
+        assert!(!is_stale_table_made(pack(3, 1), &gens));
+
+        // Non-table kinds (CONSTANT, PLACED, MIP) have kind bits set and are skipped.
+        let non_table_gen = (1u32 << super::super::KIND_SHIFT) | 1;
+        assert!(!is_stale_table_made(pack(0, non_table_gen), &gens));
+        let placed_gen = (2u32 << super::super::KIND_SHIFT) | 1;
+        assert!(!is_stale_table_made(pack(1, placed_gen), &gens));
+    }
 
     /// Typed buffer views of integer formats are marked in the table of
     /// strides; float, normalized, raw and structured ones are not, and the
