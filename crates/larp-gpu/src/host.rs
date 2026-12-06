@@ -1930,6 +1930,15 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
             larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // NVIDIA GPUs have min=32, max=32 wave lanes (AMD RDNA is 32..64, Intel is 8/16..32).
+            let nvidia = o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 32;
+            larp_shader::emit::set_host_nvidia(nvidia);
+            if nvidia && larp_shader::emit::host_float_bits() != 0 {
+                tracing::info!(
+                    bits = larp_shader::emit::host_float_bits(),
+                    "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+                );
+            }
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
