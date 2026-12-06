@@ -137,6 +137,14 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Remove cached translated shaders and compiled pipeline blobs without
+    /// touching saves or settings (`data/`). With `--all`, also removes the
+    /// recorded pipeline catalog (`created-pipelines.bin` and `quad-pipelines.txt`).
+    CleanCache {
+        /// Also delete `created-pipelines.bin` and `quad-pipelines.txt`.
+        #[arg(long)]
+        all: bool,
+    },
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -237,6 +245,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::CleanCache { all } => clean_cache(all),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
@@ -272,6 +281,49 @@ fn show_config() -> Result<()> {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
+    }
+    Ok(())
+}
+
+fn clean_cache(all: bool) -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let shaders = cfg.cache_dir.join("shaders");
+    let pipelines = cfg.cache_dir.join("pipelines");
+    let mut removed = 0usize;
+
+    if shaders.exists() {
+        std::fs::remove_dir_all(&shaders)?;
+        println!("removed      {}", shaders.display());
+        removed += 1;
+    }
+    if pipelines.is_dir() {
+        for entry in std::fs::read_dir(&pipelines)?.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let remove = name == "blobs"
+                || name.starts_with("blobs-")
+                || name.starts_with(".stale-")
+                || (all && matches!(name, "created-pipelines.bin" | "quad-pipelines.txt"));
+            if !remove {
+                continue;
+            }
+            let path = entry.path();
+            if path.is_dir() {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+            println!("removed      {}", path.display());
+            removed += 1;
+        }
+    }
+    if removed == 0 {
+        println!("cache already clean ({})", cfg.cache_dir.display());
+    } else {
+        println!(
+            "done         removed {removed} cache item(s); saves/settings in {} untouched",
+            cfg.data_dir.display()
+        );
     }
     Ok(())
 }
