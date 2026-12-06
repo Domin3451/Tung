@@ -1908,13 +1908,27 @@ fn create() -> windows::core::Result<Host> {
         // PIX can also launch this process with the GPU capturer already loaded.
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        // On the card `adapter` picks (#617), with what the layer requires;
+        // else on DXGI's first card, as before the pick.
+        let (device, fell_back) =
+            crate::adapter::make_with_fallback(crate::adapter::chosen_adapter(), |adapter| {
+                let mut device: Option<ID3D12Device> = None;
+                match adapter {
+                    Some(adapter) => {
+                        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+                    }
+                    None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                }
+                let device = device.ok_or_else(windows::core::Error::empty)?;
+                enhanced_barriers(&device)?;
+                Ok::<_, windows::core::Error>(device)
+            })
+            // What the TDR settings are, also when no card made the device.
+            .inspect_err(|_| crate::tdr::log())?;
+        crate::adapter::made_on(device.GetAdapterLuid(), fell_back);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
-        enhanced_barriers(&device)?;
         // The runtime's background work (the driver compiling shaders again
         // on the "D3D Background Thread"s, for minutes after pipelines were
         // made or loaded) is left as it is: while those threads ran, the
@@ -1963,7 +1977,19 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
-        tracing::info!("host device: D3D12 device made");
+        match adapter.as_ref().and_then(|adapter| adapter.GetDesc1().ok()) {
+            Some(desc) => {
+                let luid = desc.AdapterLuid;
+                tracing::info!(
+                    adapter = %crate::adapter::name_of(&desc),
+                    vendor = format_args!("{:#06x}", desc.VendorId),
+                    dedicated_mb = desc.DedicatedVideoMemory >> 20,
+                    luid = format_args!("{:08x}:{:08x}", luid.HighPart, luid.LowPart),
+                    "host device: D3D12 device made"
+                );
+            }
+            None => tracing::info!("host device: D3D12 device made"),
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
