@@ -211,7 +211,7 @@ larp_has_native_d3dcompiler() {
   dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
   [[ -f "$dll" ]] || return 1
   if command -v stat >/dev/null 2>&1; then
-    size="$(stat -c '%s' "$dll" 2>/dev/null || echo 0)"
+    size="$(stat -Lc '%s' "$dll" 2>/dev/null || echo 0)"
   else
     size="$(wc -c < "$dll" 2>/dev/null || echo 0)"
   fi

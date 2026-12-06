@@ -3667,11 +3667,14 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
             String::from_utf8_lossy(b).into_owned()
         });
-        if crate::host::on_wine() {
+        let compiler_hint = text.as_deref().is_some_and(|e| {
+            e.contains("unrecognized compiler target") || e.contains("Load4")
+        });
+        if compiler_hint && crate::host::on_wine() {
             tracing::warn!(
                 what,
                 errors = text.unwrap_or_default(),
-                "host ray tracing: a pass of ours does not compile (under Wine/Proton, install native d3dcompiler_47.dll e.g. via `winetricks d3dcompiler_47`)"
+                "host ray tracing: a pass of ours does not compile (run `./linux/setup.sh` to install or update the compiler. If this error persists with a Wine builtin, retry with `--force-d3dcompiler`)"
             );
         } else {
             tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
