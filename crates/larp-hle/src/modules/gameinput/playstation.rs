@@ -838,6 +838,7 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
+#[cfg(test)]
 pub(super) fn slots(
     mode: Mode,
     mut xinput: [Option<PadState>; super::PADS],
