@@ -616,7 +616,9 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 7] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 8] = [
+        // "I own the Ultimate Edition": the Upgrade's store id (see xstore).
+        ("ultimate", "LARP_OWNED", |v| (v == "1").then_some("9PN4LLBR8RCH")),
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
