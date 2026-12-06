@@ -66,6 +66,11 @@ pub const FIXED: u32 = 64;
 /// half has a lane where every lane is in EXEC (`lower.rs`,
 /// `v_readfirstlane_b32`).
 pub const FIRST: u32 = 32;
+/// Intra-block Wave32 dead / redundant `dx.op.barrier` elimination
+/// (`LARP_W32_BARRIER_OPT`): drops covered adjacent barriers, read-after-read
+/// TGSM-only `barrier(9)` between LDS loads, and dead trailing TGSM-only
+/// `barrier(9)` before `Term::Ret`.
+pub const BARRIERS: u32 = 128;
 /// The passes over the module.
 pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
 /// Every pass.
@@ -226,10 +231,131 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// Root address space of a pointer operand traced through `Op::Gep` chains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtrRoot {
+    /// Initialized constant table global (immutable).
+    ConstGlobal,
+    /// Thread-group shared memory global (`space == 3`, LDS/TGSM).
+    SharedGlobal,
+    /// Any other pointer (conservative).
+    Unknown,
+}
+
+/// Intra-block `dx.op.barrier(mode)` state machine for [`BARRIERS`]:
+/// 1. Adjacent covered barrier: `B1(m1) -> [Effect::Pure*] -> B2(m2)` with
+///    `(m2 & m1) == m2` drops `B2`.
+/// 2. Read-after-read TGSM-only middle barrier:
+///    `B_anchor(m & 9 == 9) -> [>=1 LDS load] -> B_mid(9) -> [>=1 LDS load] -> B_end(m & 9 == 9) | Ret`
+///    (with only pure ops, proven read-only SRV loads, or lane ops in between) drops `B_mid`.
+/// 3. Dead trailing TGSM-only barrier before `Term::Ret`:
+///    `B_tail(mode)` with `(mode & 1) != 0 && (mode & !(1 | 8)) == 0` (explicitly
+///    excluding UAV/device fence bits `2 | 4` and fence-only `mode == 8`) followed
+///    only by pure ops / const-table loads / proven read-only SRV reads / non-LDS
+///    non-atomic sink stores and ending in `Term::Ret` drops `B_tail`.
+#[derive(Default)]
+struct BarrierState {
+    adj: Option<u64>,
+    rar: RarState,
+    dead_tail: Option<usize>,
+}
+
+#[derive(Default, Clone, Copy)]
+enum RarState {
+    #[default]
+    None,
+    AfterAnchor {
+        anchor_mode: u64,
+        saw_lds_load: bool,
+    },
+    AfterMid {
+        anchor_mode: u64,
+        mid_mode: u64,
+        mid_pos: usize,
+        saw_lds_load: bool,
+    },
+    TailBeforeRet {
+        mid_pos: usize,
+    },
+}
+
+impl BarrierState {
+    fn reset(&mut self) {
+        self.adj = None;
+        self.rar = RarState::None;
+        self.dead_tail = None;
+    }
+
+    fn is_group_tgsm_only(mode: u64) -> bool {
+        (mode & 1) != 0 && (mode & !(1 | 8)) == 0
+    }
+
+    fn on_load(&mut self, root: PtrRoot) {
+        self.adj = None;
+        match root {
+            PtrRoot::ConstGlobal => {}
+            PtrRoot::SharedGlobal => {
+                self.dead_tail = None;
+                match &mut self.rar {
+                    RarState::AfterAnchor { saw_lds_load, .. }
+                    | RarState::AfterMid { saw_lds_load, .. } => *saw_lds_load = true,
+                    RarState::TailBeforeRet { .. } | RarState::None => {}
+                }
+            }
+            PtrRoot::Unknown => self.reset(),
+        }
+    }
+
+    fn on_readonly_srv_read(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
+                RarState::AfterAnchor { anchor_mode, saw_lds_load }
+            }
+            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+                if mid_mode & (2 | 4) == 0 =>
+            {
+                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+
+    fn on_lanes(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterAnchor { anchor_mode, saw_lds_load } => {
+                RarState::AfterAnchor { anchor_mode, saw_lds_load }
+            }
+            RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+                if Self::is_group_tgsm_only(mid_mode) =>
+            {
+                RarState::AfterMid { anchor_mode, mid_mode, mid_pos, saw_lds_load }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+
+    fn on_non_lds_sink_store(&mut self) {
+        self.adj = None;
+        self.rar = match self.rar {
+            RarState::AfterMid { mid_mode, mid_pos, saw_lds_load: true, .. }
+                if Self::is_group_tgsm_only(mid_mode) =>
+            {
+                RarState::TailBeforeRet { mid_pos }
+            }
+            RarState::TailBeforeRet { mid_pos } => RarState::TailBeforeRet { mid_pos },
+            _ => RarState::None,
+        };
+    }
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | BARRIERS) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -730,7 +856,94 @@ impl Module {
         })
     }
 
-    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
+    /// Traces a pointer operand through `Op::Gep` chains (bounded depth) to
+    /// identify its underlying global address space.
+    fn ptr_root(&self, mut ptr: V) -> PtrRoot {
+        for _ in 0..16 {
+            match ptr {
+                V::Inst(g) => match &self.insts[g as usize].op {
+                    Op::Gep(_, base, _) => ptr = *base,
+                    _ => return PtrRoot::Unknown,
+                },
+                V::Global(g) => {
+                    let global = &self.globals[g as usize];
+                    if global.init.is_some() {
+                        return PtrRoot::ConstGlobal;
+                    }
+                    if global.space == 3 {
+                        return PtrRoot::SharedGlobal;
+                    }
+                    return PtrRoot::Unknown;
+                }
+                _ => return PtrRoot::Unknown,
+            }
+        }
+        PtrRoot::Unknown
+    }
+
+    /// Constant `mode` argument of a `dx.op.barrier(80, mode)` call.
+    fn barrier_mode(&self, f: u32, args: &[V]) -> Option<u64> {
+        if self.funcs[f as usize].name != "dx.op.barrier" {
+            return None;
+        }
+        if args.first().and_then(|&op| self.int_k(op)).map(|k| k.1) != Some(80) {
+            return None;
+        }
+        args.get(1).and_then(|&m| self.int_k(m)).map(|k| k.1)
+    }
+
+    /// Whether a `dx.op.*` read call is proven to target a read-only SRV (never a UAV).
+    fn is_readonly_srv_read(&self, i: u32, f: u32, args: &[V], every_buf_ro: bool) -> bool {
+        if self.fixed_read(i, every_buf_ro) {
+            return true;
+        }
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        let is_srv_op = name.starts_with("sample")
+            || name.starts_with("textureGather")
+            || name.starts_with("textureLoad")
+            || name.starts_with("bufferLoad")
+            || name.starts_with("rawBufferLoad");
+        if !is_srv_op {
+            return false;
+        }
+        // Check handle annotation: bit 0x1000 marks a UAV; absent means SRV.
+        let Some(&V::Inst(ann)) = args.get(1) else {
+            return false;
+        };
+        let Op::Call(af, aargs) = &self.insts[ann as usize].op else {
+            return false;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" {
+            return false;
+        }
+        let Some(&V::Const(props)) = aargs.get(2) else {
+            return false;
+        };
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        match fields.first().map(|&idx| &self.consts[idx as usize].1) {
+            Some(Const::Int(kind)) => (*kind & 0x1000) == 0,
+            _ => false,
+        }
+    }
+
+    /// Whether a `dx.op.*` call is a non-atomic, non-LDS sink store (stage outputs or
+    /// buffer/texture stores) that does not read LDS and is unaffected by a TGSM-only barrier.
+    fn is_non_lds_sink_store(&self, f: u32) -> bool {
+        let name = self.funcs[f as usize].name.as_str();
+        let name = name.strip_prefix("dx.op.").unwrap_or(name);
+        name.starts_with("storeOutput")
+            || name.starts_with("storeVertexOutput")
+            || name.starts_with("storePrimitiveOutput")
+            || name == "emitIndices"
+            || name.starts_with("bufferStore")
+            || name.starts_with("rawBufferStore")
+            || name.starts_with("textureStore")
+    }
+
+    /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`], [`FIXED`] and [`BARRIERS`]: one walk over the
     /// dominator tree. Returns whether anything changed.
     fn merge(&mut self, passes: u32) -> bool {
         if self.blocks.is_empty() {
@@ -738,7 +951,12 @@ impl Module {
         }
         let effects = self.effects();
         let tree = self.dominator_tree();
-        let fixed = (passes & FIXED != 0).then(|| !self.stores_to_buffers());
+        let no_buf_stores = if passes & (FIXED | BARRIERS) != 0 {
+            !self.stores_to_buffers()
+        } else {
+            false
+        };
+        let fixed = (passes & FIXED != 0).then_some(no_buf_stores);
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
         // Joins of one value: until none is left (one gone can leave
@@ -854,6 +1072,8 @@ impl Module {
             }
             let body = std::mem::take(&mut self.blocks[b].body);
             let mut kept = Vec::with_capacity(body.len());
+            let mut barriers = BarrierState::default();
+            let mut dropped_kept = false;
             for i in body {
                 map_operands(&mut self.insts[i as usize].op, |v| {
                     let v = resolve(&repl, v);
@@ -903,10 +1123,128 @@ impl Module {
                     }
                     read.insert(key, V::Inst(i));
                 }
+                if passes & BARRIERS != 0 {
+                    match &self.insts[i as usize].op {
+                        Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => {
+                            barriers.reset();
+                        }
+                        Op::Load(ptr) => {
+                            let root = self.ptr_root(*ptr);
+                            barriers.on_load(root);
+                        }
+                        Op::Call(f, args) => {
+                            let f = *f;
+                            if self.funcs[f as usize].name == "dx.op.barrier" {
+                                if let Some(mode) = self.barrier_mode(f, args) {
+                                    // 1. Adjacent covered barrier: drop B2 if prev covers all its bits.
+                                    if let Some(prev) = barriers.adj
+                                        && (mode & prev) == mode
+                                    {
+                                        changed = true;
+                                        continue;
+                                    }
+                                    // 2. RAR TGSM-only middle barrier bounded on the right by a covering group+TGSM barrier.
+                                    if let RarState::AfterMid {
+                                        anchor_mode,
+                                        mid_mode,
+                                        mid_pos,
+                                        saw_lds_load: true,
+                                    } = barriers.rar
+                                        && (mode & 9) == 9
+                                        && BarrierState::is_group_tgsm_only(mid_mode)
+                                        && (mid_mode & anchor_mode) == mid_mode
+                                        && (mid_mode & mode) == mid_mode
+                                    {
+                                        kept[mid_pos] = u32::MAX;
+                                        dropped_kept = true;
+                                        changed = true;
+                                    }
+                                    let pos = kept.len();
+                                    barriers.adj = Some(mode);
+                                    barriers.dead_tail =
+                                        BarrierState::is_group_tgsm_only(mode).then_some(pos);
+                                    barriers.rar = if (mode & 9) == 9 {
+                                        match barriers.rar {
+                                            RarState::AfterAnchor {
+                                                anchor_mode,
+                                                saw_lds_load: true,
+                                            } if BarrierState::is_group_tgsm_only(mode)
+                                                && (mode & anchor_mode) == mode =>
+                                            {
+                                                RarState::AfterMid {
+                                                    anchor_mode,
+                                                    mid_mode: mode,
+                                                    mid_pos: pos,
+                                                    saw_lds_load: false,
+                                                }
+                                            }
+                                            _ => RarState::AfterAnchor {
+                                                anchor_mode: mode,
+                                                saw_lds_load: false,
+                                            },
+                                        }
+                                    } else {
+                                        RarState::None
+                                    };
+                                } else {
+                                    barriers.reset();
+                                }
+                            } else {
+                                match class {
+                                    Effect::Pure => {}
+                                    Effect::Reads => {
+                                        if self.is_readonly_srv_read(i, f, args, no_buf_stores) {
+                                            barriers.on_readonly_srv_read();
+                                        } else {
+                                            barriers.reset();
+                                        }
+                                    }
+                                    Effect::Lanes => barriers.on_lanes(),
+                                    Effect::Writes => {
+                                        if self.is_non_lds_sink_store(f) {
+                                            barriers.on_non_lds_sink_store();
+                                        } else {
+                                            barriers.reset();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 if class == Effect::Writes {
                     read.clear();
                 }
                 kept.push(i);
+            }
+            if passes & BARRIERS != 0 && matches!(self.blocks[b].term, Some(Term::Ret)) {
+                if let RarState::AfterMid {
+                    mid_mode,
+                    mid_pos,
+                    saw_lds_load: true,
+                    ..
+                } = barriers.rar
+                    && BarrierState::is_group_tgsm_only(mid_mode)
+                {
+                    kept[mid_pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                } else if let RarState::TailBeforeRet { mid_pos } = barriers.rar {
+                    kept[mid_pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                }
+                if let Some(pos) = barriers.dead_tail
+                    && kept[pos] != u32::MAX
+                {
+                    kept[pos] = u32::MAX;
+                    dropped_kept = true;
+                    changed = true;
+                }
+            }
+            if dropped_kept {
+                kept.retain(|&x| x != u32::MAX);
             }
             self.blocks[b].body = kept;
             if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
@@ -1191,5 +1529,131 @@ impl Module {
                 *f = new[*f as usize];
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn barrier_modes(&self) -> Vec<u64> {
+        let mut modes = Vec::new();
+        for blk in &self.blocks {
+            for &i in &blk.body {
+                if let Op::Call(f, args) = &self.insts[i as usize].op
+                    && let Some(mode) = self.barrier_mode(*f, args)
+                {
+                    modes.push(mode);
+                }
+            }
+        }
+        modes
+    }
+}
+
+#[cfg(test)]
+mod barrier_opt_tests {
+    use super::*;
+    use crate::emit::shader::Shader;
+
+    fn emit_barrier(s: &mut Shader, b: usize, mode: u32) {
+        let m = s.m.i32(mode);
+        let void = s.t.void;
+        s.op(b, "barrier", Attr::NoDuplicate, void, 80, &[m]);
+    }
+
+    #[test]
+    fn adj_covered_barrier_dropped_and_stronger_kept() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let a = s.m.i32(3);
+        let c = s.m.i32(5);
+        emit_barrier(&mut s, b, 11); // group + UAV + TGSM
+        let _sum = s.m.bin(b, Bin::Add, a, c);
+        emit_barrier(&mut s, b, 9); // covered by 11 across pure ALU -> drop
+        emit_barrier(&mut s, b, 15); // adds device bit 4 (not covered by 11) -> keep
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(BARRIERS);
+        assert_eq!(s.m.barrier_modes(), vec![11, 15]);
+    }
+
+    #[test]
+    fn rar_lds_middle_barrier_dropped_and_intervening_store_kept() {
+        // Positive: B(9) -> LDS load -> B(9) -> LDS load -> B(9) -> store -> Ret
+        // Middle B(9) is RAR and dropped; trailing B(9) is followed by LDS store so kept.
+        let mut s = Shader::new(false);
+        s.lds_dwords = 4;
+        let b = s.entry;
+        let lds = s.lds();
+        let zero = s.m.i32(0);
+        let one = s.m.i32(1);
+        let p0 = s.m.element(b, lds, zero);
+        let p1 = s.m.element(b, lds, one);
+        s.m.store(b, p0, one);
+        emit_barrier(&mut s, b, 9);
+        let x = s.m.load(b, p0);
+        emit_barrier(&mut s, b, 9); // RAR middle -> drop
+        let y = s.m.load(b, p1);
+        let sum = s.m.bin(b, Bin::Add, x, y);
+        emit_barrier(&mut s, b, 9); // WAR before store -> keep
+        s.m.store(b, p0, sum);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(BARRIERS);
+        assert_eq!(s.m.barrier_modes(), vec![9, 9]);
+
+        // Negative: B(9) -> LDS load -> LDS store -> B(9) -> LDS load -> Ret
+        // Store between reads makes second B(9) a live RAW sync -> both must stay.
+        let mut neg = Shader::new(false);
+        neg.lds_dwords = 4;
+        let b = neg.entry;
+        let lds = neg.lds();
+        let zero = neg.m.i32(0);
+        let one = neg.m.i32(1);
+        let p0 = neg.m.element(b, lds, zero);
+        let p1 = neg.m.element(b, lds, one);
+        emit_barrier(&mut neg, b, 9);
+        let x = neg.m.load(b, p0);
+        neg.m.store(b, p1, x);
+        emit_barrier(&mut neg, b, 9); // live RAW -> must keep
+        let _y = neg.m.load(b, p1);
+        neg.m.terminate(b, Term::Ret);
+        neg.m.optimise(BARRIERS);
+        assert_eq!(neg.m.barrier_modes(), vec![9, 9]);
+    }
+
+    #[test]
+    fn dead_trailing_tgsm_barrier_dropped_while_uav_and_fence_only_kept() {
+        // Positive: trailing B(9) before Ret with no subsequent LDS read/write is dropped.
+        let mut s = Shader::new(false);
+        s.lds_dwords = 4;
+        let b = s.entry;
+        let lds = s.lds();
+        let zero = s.m.i32(0);
+        let p0 = s.m.element(b, lds, zero);
+        s.m.store(b, p0, zero);
+        emit_barrier(&mut s, b, 9); // live before load
+        let v = s.m.load(b, p0);
+        emit_barrier(&mut s, b, 9); // dead tail before Ret -> drop
+        let uav = s.root_uav_handle(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask = s.m.i8(1);
+        let align = s.m.i32(4);
+        let void = s.t.void;
+        s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &[uav, zero, undef, v, undef, undef, undef, mask, align]);
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(BARRIERS);
+        assert_eq!(s.m.barrier_modes(), vec![9]);
+
+        // Negative 1: trailing B(11) has UAV fence bit 2 -> must stay.
+        let mut uav_b = Shader::new(false);
+        let b = uav_b.entry;
+        emit_barrier(&mut uav_b, b, 11);
+        uav_b.m.terminate(b, Term::Ret);
+        uav_b.m.optimise(BARRIERS);
+        assert_eq!(uav_b.m.barrier_modes(), vec![11]);
+
+        // Negative 2: trailing B(8) is fence-only (no group sync bit 0) -> must stay.
+        let mut fence_only = Shader::new(false);
+        let b = fence_only.entry;
+        emit_barrier(&mut fence_only, b, 8);
+        fence_only.m.terminate(b, Term::Ret);
+        fence_only.m.optimise(BARRIERS);
+        assert_eq!(fence_only.m.barrier_modes(), vec![8]);
     }
 }
