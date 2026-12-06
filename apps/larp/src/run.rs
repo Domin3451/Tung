@@ -248,6 +248,10 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The pause menu's Exit Game: shown, and it ends the title instead of
+    // loading the last save (build 1.0.2.1; `LARP_EXIT_GAME=0` turns it off).
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { larp_hle::exitgame::install(image.base()) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
