@@ -6216,23 +6216,6 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
-/// Maximum total bytes of buffer copies inlined onto the `GRAPHICS` queue
-/// on UMA hosts to avoid cross-queue SDMA copies and fence waits.
-const INLINE_COPY_MAX_BYTES: u64 = 512 << 10;
-
-/// Whether small non-readback buffer copies in `GRAPHICS` submissions inline
-/// directly on the graphics queue (`LARP_INLINE_SMALL_COPIES`: `0` disables,
-/// `1` forces, unset defaults to enabled on UMA hosts).
-fn inline_small_copies(host: &Host) -> bool {
-    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_INLINE_SMALL_COPIES").ok().as_deref() {
-        Some("1") => Some(true),
-        Some("0") => Some(false),
-        _ => None,
-    });
-    asked.unwrap_or_else(|| host.is_uma())
-}
-
 /// `LARP_SWEEP_SETTLE=1`: restores the legacy 5 s full-GPU settle before `sweep()`.
 fn sweep_settle() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -6654,7 +6637,7 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64, queue: usize) {
+    fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -6672,25 +6655,9 @@ impl Host {
         };
         let total = pieces.len() + up.len() + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
-            let total_bytes: u64 = pieces
-                .iter()
-                .map(|c| c.len)
-                .chain(up.iter().map(|s| s.len))
-                .chain(heap.iter().flat_map(|(q, _)| q.iter().map(|c| c.len)))
-                .sum();
-            let copy_queue_idle = !COPIES_UNSIGNALLED.load(Ordering::Relaxed)
-                && self.copy_sent.load(Ordering::Acquire)
-                    <= self.copy_waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::GRAPHICS];
-            let can_inline = queue == crate::queues::GRAPHICS
-                && inline_small_copies(self)
-                && total_bytes <= INLINE_COPY_MAX_BYTES
-                && copy_queue_idle;
-
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                if !can_inline {
-                    self.copies_behind_tiles();
-                }
+                self.copies_behind_tiles();
             }
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
@@ -6725,13 +6692,7 @@ impl Host {
                     });
                 }
             }
-            if !can_inline || !self.copy_send_inline_graphics(number, &copies) {
-                if !pieces.is_empty() && can_inline {
-                    // Fallback if inline list creation failed: ensure copy_queue orders after sparse::send.
-                    self.copies_behind_tiles();
-                }
-                self.copy_send_refs(number, &copies);
-            }
+            self.copy_send_refs(number, &copies);
             drop(copies);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -6949,87 +6910,6 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
-    /// Records small non-readback copies directly onto the `GRAPHICS` queue
-    /// on UMA hosts so no SDMA copy queue submission or cross-queue fence is needed.
-    fn copy_send_inline_graphics(&self, number: u64, copies: &[CopyRef<'_>]) -> bool {
-        if copies.is_empty() {
-            return true;
-        }
-        let mut runs = copy_runs(copies);
-        if runs.is_empty() {
-            return true;
-        }
-        let Some((lease, list)) = self.small_list() else {
-            return false;
-        };
-        let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() else {
-            keep_small(number, (lease, list), Vec::new());
-            return false;
-        };
-        self.graphics_send(crate::queues::SEND_COPIES, |_| false);
-        crate::cardzones::layer(&list, true, "layer: inline UMA small buffer copies");
-        let opt = crate::perf_flags::opt_copy_batch();
-        let copy_before = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_ALL,
-            SyncAfter: D3D12_BARRIER_SYNC_COPY,
-            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
-        };
-        let before_group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_before },
-        };
-        let copy_between = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COPY,
-            SyncAfter: D3D12_BARRIER_SYNC_COPY,
-            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-            AccessAfter: D3D12_BARRIER_ACCESS_COPY_DEST,
-        };
-        let between_group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_between },
-        };
-        let copy_after = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COPY,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL,
-            AccessBefore: D3D12_BARRIER_ACCESS_COPY_DEST,
-            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
-        };
-        let after_group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &copy_after },
-        };
-        let mut local = [0u64; 2 * COPY_CLASSES];
-        // SAFETY: `list` is open on a DIRECT allocator and all source/dest buffers stay alive until `number` finishes.
-        let sent = unsafe {
-            crate::submitzones::host(|| -> windows::core::Result<()> {
-                list7.Barrier(&[before_group]);
-                for (r_idx, run) in runs.iter_mut().enumerate() {
-                    if r_idx > 0 {
-                        list7.Barrier(&[between_group]);
-                    }
-                    copy_runs_emit(&list, copies, run, opt, &mut local);
-                }
-                list7.Barrier(&[after_group]);
-                crate::cardzones::layer_close(&list);
-                list.Close()?;
-                self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                Ok(())
-            })
-        };
-        if let Err(e) = sent {
-            fail(format_args!("inline UMA copies could not be sent on the graphics queue ({e})"));
-        }
-        self.card_sent(crate::queues::GRAPHICS);
-        self.signal_graphics_for_copies();
-        keep_small(number, (lease, list), Vec::new());
-        record_copy_stats(local, 0);
-        true
-    }
-
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         if copies.is_empty() {
@@ -7040,9 +6920,6 @@ impl Host {
         if runs.is_empty() {
             return;
         }
-        // Order copy_queue after any earlier GRAPHICS work that touched shared destinations
-        // (sparse tile mappings or UMA inline graphics copies).
-        self.copies_behind_graphics(false);
         let mut first_list: Option<Small> = None;
         if opt && runs.len() > 1 {
             let Some((lease, list)) = self.copy_list() else {
@@ -9065,24 +8942,18 @@ impl Host {
         crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS]));
     }
 
-    /// Signals `self.tiles_fence` on `self.queues[GRAPHICS]` so later `copy_queue`
-    /// work waits for preceding graphics-queue work (tile mappings or inline UMA copies).
-    fn signal_graphics_for_copies(&self) {
-        let value = self.tiles_sent.load(Ordering::Acquire) + 1;
-        // SAFETY: our queue and a fence of ours.
-        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
-            fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
-        }
-        self.tiles_sent.store(value, Ordering::Release);
-    }
-
     /// A send mapped chunks of the pieces' buffers on the graphics queue
     /// (`crate::sparse::send`, under the submission lock): a fence of
     /// their own is signalled behind them there, for the copy queue
     /// ([`Host::copies_behind_tiles`]). The queues' own fences are left to
     /// the submissions.
     pub(crate) fn geometry_tiles_sent(&self) {
-        self.signal_graphics_for_copies();
+        let value = self.tiles_sent.load(Ordering::Relaxed) + 1;
+        // SAFETY: our queue and a fence of ours.
+        if let Err(e) = unsafe { self.queues[crate::queues::GRAPHICS].Signal(&self.tiles_fence, value) } {
+            fail(format_args!("the tile mappings' fence could not be signalled on the graphics queue ({e})"));
+        }
+        self.tiles_sent.store(value, Ordering::Relaxed);
     }
 
     /// The copy queue runs nothing sent to it from here on before the
@@ -9095,15 +8966,11 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_tiles(&self) {
-        self.copies_behind_graphics(true);
-    }
-
-    fn copies_behind_graphics(&self, count_tiles: bool) {
-        let value = self.tiles_sent.load(Ordering::Acquire);
-        if value <= self.tiles_waited.load(Ordering::Acquire) {
+        let value = self.tiles_sent.load(Ordering::Relaxed);
+        if value <= self.tiles_waited.load(Ordering::Relaxed) {
             return;
         }
-        self.tiles_waited.store(value, Ordering::Release);
+        self.tiles_waited.store(value, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
             return;
@@ -9113,9 +8980,7 @@ impl Host {
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
-        if count_tiles {
-            crate::pieces::copies_waited();
-        }
+        crate::pieces::copies_waited();
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -9781,7 +9646,7 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission, queue);
+            self.small_and_heap_send(this_submission);
         } else {
             if crate::shadow::owned_sends_waiting() {
                 self.small_send(this_submission);
