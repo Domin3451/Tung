@@ -670,8 +670,13 @@ fn castable_supported() -> bool {
         let Some(host) = crate::host::host() else {
             return false;
         };
-        let (device, _relaxed, _device10) = host.format_casting();
+        let (device, relaxed, device10) = host.format_casting();
         if device.is_none() {
+            tracing::warn!(
+                relaxed_format_casting = relaxed,
+                device10,
+                "LARP_CASTABLE_FORMATS=1 but the host lacks relaxed format casting or ID3D12Device10: castable sRGB                  copies stay off"
+            );
             return false;
         }
         use windows::Win32::Graphics::Direct3D12::*;
@@ -684,7 +689,13 @@ fn castable_supported() -> bool {
                 size_of_val(&options) as u32,
             )
         };
-        known.is_ok() && options.EnhancedBarriersSupported.as_bool()
+        let enhanced = known.is_ok() && options.EnhancedBarriersSupported.as_bool();
+        if enhanced {
+            tracing::info!("LARP_CASTABLE_FORMATS=1: host supports enhanced barriers and relaxed format casting; castable sRGB copies on");
+        } else {
+            tracing::warn!("LARP_CASTABLE_FORMATS=1 but the host lacks enhanced barriers: castable sRGB copies stay off");
+        }
+        enhanced
     })
 }
 
@@ -2505,6 +2516,12 @@ fn host_texture(
             // (One placed in the alias pool's heap is counted with the heap.)
             if !pooled.get() {
                 crate::hostmem::committed(crate::hostmem::Pool::Textures, &heap, &t);
+            }
+            if castable.is_some() && !CASTABLE_REFUSED.load(std::sync::atomic::Ordering::Relaxed) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(desc = ?d, ?casts, "first castable sRGB host texture made (LARP_CASTABLE_FORMATS=1)");
+                });
             }
             name(&t, !casts.is_empty(), &d);
             crate::host::note_texture(what, &t);
