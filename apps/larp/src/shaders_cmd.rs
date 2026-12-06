@@ -360,6 +360,17 @@ pub fn auto_import_bundled_hints(
     fallback_game_dir: Option<&Path>,
 ) -> Result<bool> {
     let candidates = discover_bundled_hints();
+    auto_import_bundled_hints_with(cfg, fallback_game_dir, candidates, |paths, needed| {
+        scan_game_shaders(paths, needed, None)
+    })
+}
+
+fn auto_import_bundled_hints_with(
+    cfg: &larp_core::Config,
+    fallback_game_dir: Option<&Path>,
+    candidates: Vec<PathBuf>,
+    scan: impl FnOnce(&[PathBuf], &HashSet<u64>) -> HashMap<u64, Vec<u8>>,
+) -> Result<bool> {
     if candidates.is_empty() {
         return Ok(false);
     }
@@ -375,12 +386,11 @@ pub fn auto_import_bundled_hints(
         .collect();
 
     let mut pending: Vec<(PathBuf, String)> = Vec::new();
-    let mut seen_checksums: HashSet<String> = already_imported.clone();
     for path in candidates {
         match Recording::read_header_checksum(&path) {
             Ok(checksum) => {
                 let hex = format_checksum(&checksum);
-                if seen_checksums.insert(hex.clone()) {
+                if !already_imported.contains(&hex) {
                     pending.push((path, hex));
                 }
             }
@@ -394,13 +404,23 @@ pub fn auto_import_bundled_hints(
         return Ok(false);
     }
 
+    // Deduplicate candidate bundles only after full payload decode succeeds, so
+    // an earlier truncated/corrupt copy with the same 48-byte header never hides
+    // a later valid bundle.
     let mut merged = Recording::default();
-    let mut applied_stamps: Vec<String> = Vec::new();
+    let mut seen_decoded: HashSet<String> = already_imported;
+    let mut decoded_bundles: Vec<(String, HashSet<u64>)> = Vec::new();
     for (path, hex) in &pending {
+        if seen_decoded.contains(hex) {
+            continue;
+        }
         match Recording::read_from(path) {
             Ok(rec) => {
-                merged.merge(rec);
-                applied_stamps.push(hex.clone());
+                if seen_decoded.insert(hex.clone()) {
+                    let refs = rec.referenced_shaders();
+                    merged.merge(rec);
+                    decoded_bundles.push((hex.clone(), refs));
+                }
             }
             Err(e) => {
                 tracing::warn!(path = %path.display(), error = %e, "failed to decode bundled hints file");
@@ -408,7 +428,7 @@ pub fn auto_import_bundled_hints(
         }
     }
 
-    if merged.pipelines.is_empty() || applied_stamps.is_empty() {
+    if merged.pipelines.is_empty() || decoded_bundles.is_empty() {
         return Ok(false);
     }
 
@@ -435,13 +455,13 @@ pub fn auto_import_bundled_hints(
         };
         println!(
             "hints          importing {} bundled recording(s) ({} pipelines, scanning {} for {} shader(s))...",
-            applied_stamps.len(),
+            decoded_bundles.len(),
             merged.pipelines.len(),
             game_dir.display(),
             needed.len()
         );
         let began = Instant::now();
-        let found = scan_game_shaders(&[game_dir], &needed, None);
+        let found = scan(&[game_dir], &needed);
         println!(
             "hints          matched {} / {} shader(s) in {:.1} s",
             found.len(),
@@ -460,15 +480,36 @@ pub fn auto_import_bundled_hints(
         report.quads_added
     );
 
-    let mut stamp_file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&stamp_path)
-        .with_context(|| format!("opening {}", stamp_path.display()))?;
-    for hex in &applied_stamps {
-        writeln!(stamp_file, "{hex}")?;
+    // Only stamp bundles whose referenced shaders are all resolved; leave
+    // partial/unresolved bundles unstamped so they retry if missing game files
+    // become available on a later run.
+    let completed_stamps: Vec<&str> = decoded_bundles
+        .iter()
+        .filter(|(_, refs)| {
+            refs.iter()
+                .all(|h| existing_shaders.contains(h) || containers.contains_key(h))
+        })
+        .map(|(hex, _)| hex.as_str())
+        .collect();
+
+    if !completed_stamps.is_empty() {
+        let mut stamp_file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&stamp_path)
+            .with_context(|| format!("opening {}", stamp_path.display()))?;
+        for hex in &completed_stamps {
+            writeln!(stamp_file, "{hex}")?;
+        }
+        stamp_file.sync_data()?;
     }
-    stamp_file.sync_data()?;
+
+    let unresolved_bundles = decoded_bundles.len() - completed_stamps.len();
+    if unresolved_bundles > 0 {
+        println!(
+            "hints          {unresolved_bundles} bundle(s) still have missing shaders and will retry on next launch (set LARP_SHADERS_HINTS=0 to skip)"
+        );
+    }
 
     Ok(true)
 }
@@ -546,4 +587,142 @@ fn format_checksum(bytes: &[u8; 32]) -> String {
         let _ = write!(hex, "{b:02x}");
     }
     hex
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_compute_recipe(container: &[u8]) -> Vec<u8> {
+        let mut body = vec![1u8, 5u8];
+        body.extend_from_slice(&recording::short_hash_u64(container).to_le_bytes());
+        body.push(0u8);
+        body
+    }
+
+    fn fixture_scan(paths: &[PathBuf], needed: &HashSet<u64>) -> HashMap<u64, Vec<u8>> {
+        let mut out = HashMap::new();
+        for dir in paths {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for entry in entries.filter_map(Result::ok) {
+                let Ok(bytes) = std::fs::read(entry.path()) else {
+                    continue;
+                };
+                let hash = recording::short_hash_u64(&bytes);
+                if needed.contains(&hash) {
+                    out.insert(hash, bytes);
+                }
+            }
+        }
+        out
+    }
+
+    fn temp_root(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "larp-shaders-cmd-test-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn run_retry_case(mode: &str) {
+        let root = temp_root(mode);
+        let hints_dir = root.join("hints");
+        let game_dir = root.join("game");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&hints_dir).unwrap();
+        std::fs::create_dir_all(&game_dir).unwrap();
+
+        let cfg = larp_core::Config {
+            game_dir: Some(game_dir.clone()),
+            cache_dir,
+            ..Default::default()
+        };
+        let pipelines_dir = cfg.cache_subdir("pipelines").unwrap();
+
+        let rec = Recording {
+            pipelines: vec![
+                synthetic_compute_recipe(b"shader-a"),
+                synthetic_compute_recipe(b"shader-b"),
+            ],
+            ..Default::default()
+        };
+        rec.write_to(&hints_dir.join("b.hints")).unwrap();
+
+        if mode == "duplicate" {
+            let encoded = rec.encode().unwrap();
+            std::fs::write(hints_dir.join("a.hints"), &encoded[..48]).unwrap();
+        }
+        if mode != "empty" {
+            std::fs::write(game_dir.join("a"), b"shader-a").unwrap();
+        }
+        if mode == "complete" || mode == "duplicate" {
+            std::fs::write(game_dir.join("b"), b"shader-b").unwrap();
+        }
+
+        let mut observations = Vec::new();
+        for run in 0..3 {
+            if run == 1 {
+                std::fs::write(game_dir.join("a"), b"shader-a").unwrap();
+                std::fs::write(game_dir.join("b"), b"shader-b").unwrap();
+            }
+            let candidates = collect_hints_in_dir(&hints_dir);
+            let imported =
+                auto_import_bundled_hints_with(&cfg, None, candidates, fixture_scan).unwrap();
+            let count = Recording::from_cache_dir(&pipelines_dir)
+                .unwrap()
+                .pipelines
+                .len();
+            let stamped = pipelines_dir.join(IMPORTED_HINTS_FILE).exists();
+            observations.push((imported, count, stamped));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+
+        match mode {
+            "complete" | "duplicate" => {
+                assert_eq!(observations[0], (true, 2, true));
+                assert_eq!(observations[1], (false, 2, true));
+                assert_eq!(observations[2], (false, 2, true));
+            }
+            "partial" => {
+                assert_eq!(observations[0], (true, 1, false));
+                assert_eq!(observations[1], (true, 2, true));
+                assert_eq!(observations[2], (false, 2, true));
+            }
+            "empty" => {
+                assert_eq!(observations[0], (true, 0, false));
+                assert_eq!(observations[1], (true, 2, true));
+                assert_eq!(observations[2], (false, 2, true));
+            }
+            other => panic!("unknown mode {other}"),
+        }
+    }
+
+    #[test]
+    fn auto_import_complete_stamps_and_skips_repeat_runs() {
+        run_retry_case("complete");
+    }
+
+    #[test]
+    fn auto_import_partial_retries_until_complete() {
+        run_retry_case("partial");
+    }
+
+    #[test]
+    fn auto_import_empty_retries_until_complete() {
+        run_retry_case("empty");
+    }
+
+    #[test]
+    fn auto_import_truncated_duplicate_does_not_hide_valid_bundle() {
+        run_retry_case("duplicate");
+    }
 }
