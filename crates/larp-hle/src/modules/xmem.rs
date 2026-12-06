@@ -37,6 +37,81 @@ const MIB: usize = 1 << 20;
 /// Standard memory the title has handed to the system.
 static TRANSFERRED: AtomicUsize = AtomicUsize::new(0);
 
+// The title's own memory, for `XMemGetWorkingSetStatistics`: what it got
+// from this module, counted apart from the rest of the process (the
+// layer's own memory and the card's copies of title memory).
+// shortcut: memory the title gets from the host directly (its imports of
+// `VirtualAlloc` and the heap functions) is not in it.
+
+/// Reservations made by `XMemVirtualAlloc` (not placeholders), by base:
+/// their size. Their committed private pages are the title's.
+static RESERVATIONS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+/// Bytes of `XMemAllocDefault` blocks not freed yet (outside 32-bit
+/// memory, which is a reservation above).
+static HEAP_BYTES: AtomicUsize = AtomicUsize::new(0);
+/// Bytes of physical pages allocated and not freed yet.
+static PHYSICAL_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// The committed private bytes of `reservations`; a reservation found
+/// released (free, or another allocation's) is forgotten.
+fn committed_private(reservations: &mut BTreeMap<usize, usize>) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEM_PRIVATE, VirtualQuery};
+    let mut total = 0;
+    reservations.retain(|&base, &mut size| {
+        let end = base.saturating_add(size);
+        let mut at = base;
+        while at < end {
+            // SAFETY: MEMORY_BASIC_INFORMATION is plain data.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: queries our own address space into `info`.
+            let known = unsafe { VirtualQuery(at as *const c_void, &mut info, size_of::<MEMORY_BASIC_INFORMATION>()) } != 0;
+            if !known || info.RegionSize == 0 {
+                break;
+            }
+            if at == base && (info.State == MEM_FREE || info.AllocationBase as usize != base) {
+                return false;
+            }
+            let next = (info.BaseAddress as usize).saturating_add(info.RegionSize).min(end);
+            if info.State == MEM_COMMIT && info.Type == MEM_PRIVATE {
+                total += next - at;
+            }
+            at = next;
+        }
+        true
+    });
+    total
+}
+
+/// The title's own memory in use: what it committed of its `XMemVirtualAlloc`
+/// reservations, its `XMemAllocDefault` blocks and its physical pages. Walked
+/// again at most every 250 ms (the title asks often).
+fn title_used() -> usize {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, used)) = *last
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return used;
+    }
+    let private = committed_private(&mut RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()));
+    let used = private + HEAP_BYTES.load(Ordering::Relaxed) + PHYSICAL_BYTES.load(Ordering::Relaxed);
+    *last = Some((Instant::now(), used));
+    used
+}
+
+/// `LARP_TITLE_MEMORY=title`: tell the title its own memory as what it uses
+/// ([`title_used`]). Otherwise (`process`, the default) all the process has
+/// committed, as before.
+fn report_title_memory() -> bool {
+    static TITLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TITLE.get_or_init(|| {
+        let title = std::env::var("LARP_TITLE_MEMORY").is_ok_and(|v| v.trim().eq_ignore_ascii_case("title"));
+        tracing::info!(title, "title memory: what the title is told it uses (LARP_TITLE_MEMORY=title|process)");
+        title
+    })
+}
+
 // Console additions to the host's flags.
 /// 2 MiB pages; the host reads this bit as large pages, which need a
 /// privilege.
@@ -162,6 +237,10 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() {
         larp_gpu::regions::reserved(at as usize, size, asked_kind, flags, asked_protect, !base.is_null());
+        // A new reservation of the title's (a commit inside one is in it).
+        if kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+            RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize, size);
+        }
     }
     if on_demand && !at.is_null() {
         larp_gpu::wcdemand::reserved(at as usize, size, protect);
@@ -307,6 +386,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     if block.is_null() {
         return block.cast();
     }
+    HEAP_BYTES.fetch_add(layout.size(), Ordering::Relaxed);
     // SAFETY: the block holds the alignment (at least the header) and then
     // `size` bytes.
     unsafe {
@@ -332,6 +412,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -688,6 +769,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Every page of a section committed whole is committed.
     let committed = (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(if whole { u64::MAX } else { 0 })).collect();
     let section = Arc::new(Section(handle, committed, size, Mutex::default(), pool));
+    PHYSICAL_BYTES.fetch_add(size, Ordering::Relaxed);
     let mut physical = physical();
     let first = physical.next_page;
     physical.next_page += n * FRAMES;
@@ -713,7 +795,9 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     let mut physical = physical();
     for i in 0..n {
         // SAFETY: the title passes `n` page numbers.
-        physical.pages.remove(&unsafe { *pages.add(i) });
+        if physical.pages.remove(&unsafe { *pages.add(i) }).is_some() {
+            PHYSICAL_BYTES.fetch_sub(PAGE, Ordering::Relaxed);
+        }
     }
     1
 }
@@ -1364,8 +1448,8 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
-/// The title's budget and our process's commit as what it uses. No tools
-/// memory: a retail console.
+/// The title's budget and what it uses (see below). No tools memory: a
+/// retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
 // not split by bandwidth class (GPU-optimal use reads 0); track
 // allocations per class if a title budgets from that field.
@@ -1380,28 +1464,31 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
+    // "Used" was all the process has committed, the layer's own memory and
+    // the card's included (27 GB in one run's gameplay against a limit of
+    // 13.5 GB): a title that budgets its streaming from these two figures
+    // believes it is far over its limit. The title's own memory
+    // ([`title_used`]) is told with `LARP_TITLE_MEMORY=title`; both are
+    // logged, to compare.
+    let own = title_used();
+    let process = counters.PagefileUsage;
     let stats = WorkingSet {
         title_limit: gpu_optimal + standard - TRANSFERRED.load(Ordering::Relaxed),
-        title_used: counters.PagefileUsage,
+        title_used: if report_title_memory() { own } else { process },
         gpu_optimal_limit: gpu_optimal,
         ..Default::default()
     };
-    // What the title is told, logged at the first asking and at every
-    // 1,024th: "used" is all the process has committed, the layer's own
-    // memory and the card's included (27 GB in one run's gameplay against a
-    // limit of 13.5 GB). A title that budgets its streaming from these two
-    // figures believes it is far over its limit.
-    // shortcut: the figure is not yet the title's own memory alone (its
-    // heaps and the pages it mapped); count those if this line shows the
-    // title asking.
+    // What the title is told, logged at the first asking and at every 1,024th.
     static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let asked = ASKED.fetch_add(1, Ordering::Relaxed);
     if asked.is_multiple_of(1024) {
-        tracing::debug!(
+        tracing::info!(
             asked = asked + 1,
             which = _which,
             limit_mb = stats.title_limit >> 20,
-            used_mb = stats.title_used >> 20,
+            told_mb = stats.title_used >> 20,
+            title_mb = own >> 20,
+            process_mb = process >> 20,
             "title memory: the title asked how much it uses"
         );
     }
@@ -1451,5 +1538,44 @@ pub(crate) fn module() -> HleModule {
             hle_export!(XMemGetWorkingSetStatistics),
             hle_export!(XMemTransferMemory),
         ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reservation counts what is committed of it, and is forgotten once
+    /// released.
+    #[test]
+    fn title_memory_counts_committed_pages_of_its_reservations() {
+        const SIZE: usize = 4 * MIB;
+        // SAFETY: a fresh reservation of our own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), SIZE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0);
+        let mut reservations = BTreeMap::from([(base, SIZE)]);
+        assert_eq!(committed_private(&mut reservations), 0, "reserved only");
+        // Two separate committed ranges: 64 KiB at the start, 1 MiB at 2 MiB.
+        for (at, len) in [(base, 64 << 10), (base + 2 * MIB, MIB)] {
+            // SAFETY: inside the reservation.
+            assert!(!unsafe { VirtualAlloc(at as *const c_void, len, MEM_COMMIT, PAGE_READWRITE) }.is_null());
+        }
+        assert_eq!(committed_private(&mut reservations), (64 << 10) + MIB);
+        assert_eq!(reservations.len(), 1);
+        // SAFETY: our reservation, released whole.
+        assert_ne!(unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) }, 0);
+        assert_eq!(committed_private(&mut reservations), 0);
+        assert!(reservations.is_empty(), "a released reservation is forgotten");
+    }
+
+    /// `XMemAllocDefault` blocks count while they live.
+    #[test]
+    fn title_memory_counts_default_allocator_blocks() {
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        let block = XMemAllocDefault(1000, 0);
+        assert!(!block.is_null());
+        assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
+        XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
     }
 }
