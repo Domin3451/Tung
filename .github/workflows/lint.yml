@@ -1,0 +1,71 @@
+# Style and script checks. Building and testing live in ci.yml (see #739), so
+# this workflow deliberately has no build/test job and cannot collide with it.
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  # Advisory: the tree is not rustfmt-clean today (thousands of diffs), so
+  # this reports without blocking. Run `cargo fmt --all` in one dedicated
+  # commit, then set the step's continue-on-error to false.
+  fmt:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      # rust-toolchain.toml pins the channel, targets and components;
+      # rustup installs them on first use.
+      - name: rustfmt (advisory)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      # The launchers must stay pure ASCII, and .gitattributes must make every
+      # checkout CRLF: cmd.exe can miss goto/call labels in LF-only files, and
+      # the blobs are stored LF. Checking the attribute (not the runner's
+      # working tree) means the result does not depend on the runner's
+      # core.autocrlf.
+      - name: Launcher scripts are ASCII and checked out as CRLF
+        shell: pwsh
+        run: |
+          $bad = @()
+          foreach ($line in git ls-files --eol -- 'docs/launchers/*.bat') {
+            if ($line -notmatch 'attr/text eol=crlf') { $bad += "not eol=crlf: $line" }
+          }
+          foreach ($f in Get-ChildItem docs/launchers -Filter *.bat) {
+            $b = [IO.File]::ReadAllBytes($f.FullName)
+            if ($b | Where-Object { $_ -gt 127 }) { $bad += "$($f.Name): non-ASCII byte" }
+          }
+          if (-not $bad) { 'ok' }
+          if ($bad) { $bad | ForEach-Object { Write-Error $_ }; exit 1 }
+
+  # Advisory until the tree is known to be clippy-clean on CI; flip
+  # the step's continue-on-error to false (and add -D warnings) once it is.
+  clippy:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: cargo clippy (advisory)
+        continue-on-error: true
+        run: cargo clippy --workspace --all-targets --locked

@@ -2,3 +2,7 @@
 # Keep cache keys stable across Git checkout settings.
 crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
+
+# cmd.exe needs CRLF: labels and goto can be missed in LF-only .bat files.
+# Checkout (and git archive) always produce CRLF, whatever core.autocrlf says.
+docs/launchers/*.bat text eol=crlf
