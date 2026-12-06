@@ -83,6 +83,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
 | `LARP_D3D12_DEBUG` | `0`, `1` | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
+| `LARP_D3D12_ADAPTER` | `<index>`, `<part of the name>`, `default` | unset | The GPU the device is made on: a DXGI adapter index or part of its name (case ignored), or `default` for DXGI's default adapter (which follows Windows' per-program graphics preference). Unset: the highest-performance adapter that runs shader model 6.6 (the discrete GPU of a laptop), else DXGI's default. A value that names no adapter is said in the log and ignored. |
+| `LARP_PROCESS_PRIORITY` | `normal` (or `0`, `off`) | above normal | The process runs above normal priority, so a busy background program does not starve the title's loading thread. `normal` = as started. |
 | `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
 | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
 | `LARP_SHADER_REPLACE` | `<folder>`, `0` | `bin\shader-replace` | Folder of replacement shaders; `0` runs every shader as translated (no folder needed). For bisecting `0x887A0005`. |
