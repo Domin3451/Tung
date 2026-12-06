@@ -1551,7 +1551,11 @@ fn eval_buttons(
     driving: bool,
     cinematic: bool,
     direct_active: bool,
+    radial_wheel_active: bool,
 ) -> u32 {
+    // An open selection wheel needs the normal bindings (Shift/A, Ctrl/LS,
+    // Space/X), even when seated at the wheel. Keep driving active elsewhere.
+    let driving = driving && !radial_wheel_active;
     // At the wheel Shift / Ctrl lean, and the configurable handbrake key (default
     // Space) acts as Xbox A handbrake instead of its on-foot binding — yielding
     // back to its on-foot binding (Xbox X) in Cinematic Camera so holding Space
@@ -1627,7 +1631,8 @@ fn apply_driving_overrides(
             *buttons |= RIGHT_SHOULDER;
         }
     }
-    *left_y = on(0x10) - on(0x11);
+    // Wheel actions must not also lean a vehicle forward/backward.
+    *left_y = if radial_wheel_active { 0.0 } else { on(0x10) - on(0x11) };
 }
 
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
@@ -1671,7 +1676,7 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         && crate::vehicle::keyboard_driving()
         && crate::vehicle::seat() == crate::vehicle::Seat::Driver;
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
-    let mut buttons = eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active);
+    let mut buttons = eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active, wheel_open);
 
     let wheel = WHEEL_ACCUM.swap(0, Ordering::Relaxed);
     if wheel > 0 {
@@ -1912,14 +1917,14 @@ mod tests {
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false, false), RIGHT_SHOULDER);
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -1936,18 +1941,18 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false, false), 0);
     }
 
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
     }
@@ -1981,7 +1986,7 @@ mod tests {
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
@@ -1994,19 +1999,19 @@ mod tests {
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false, false), A);
     }
 
     #[test]
@@ -2022,5 +2027,54 @@ mod tests {
         assert_eq!(normalize_unit_circle(1.0, 0.0), (1.0, 0.0));
         let (dx, dy) = normalize_unit_circle(1.0, 1.0);
         assert!((dx.hypot(dy) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn driving_radial_wheel_restores_normal_shift_ctrl_space_actions() {
+        let cfg = default_bindings();
+        for (vk, expected) in [(0x10, A), (0xA0, A), (0xA1, A), (0x11, LEFT_STICK), (0x20, X)] {
+            assert_eq!(eval_buttons(&cfg, &[ks(vk)], 0, true, false, true, true), expected);
+        }
+    }
+
+    #[test]
+    fn driving_radial_wheel_honors_custom_binding_and_handbrake() {
+        let mut cfg = build_bindings(&parse_ini_text("sprint = RSHIFT\njump = SPACE\n"));
+        cfg.handbrake_vk = 0xA1;
+        assert_eq!(eval_buttons(&cfg, &[ks(0xA1)], 0, true, false, true, true), A);
+        cfg.handbrake_vk = 0x05;
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, true, false, true, false), A);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, true, false, true, true), LEFT_SHOULDER);
+    }
+
+    #[test]
+    fn driving_radial_wheel_keeps_gas_brake_without_shift_ctrl_lean() {
+        let cfg = default_bindings();
+        for cinematic in [false, true] {
+            for (movement, modifier, expected_lt, expected_rt) in [
+                (b'W', 0xA0, 0.0, 1.0),
+                (b'S', 0xA2, 1.0, 0.0),
+            ] {
+                let keys = [ks(movement), ks(modifier)];
+                let mut buttons = eval_buttons(&cfg, &keys, 0, true, cinematic, true, true);
+                let (mut lt, mut rt, mut ly) = (0.0, 0.0, 1.0);
+                apply_driving_overrides(&cfg, &keys, 0, true, cinematic, &mut buttons, &mut lt, &mut rt, &mut ly);
+                assert_eq!((lt, rt, ly), (expected_lt, expected_rt, 0.0));
+            }
+        }
+    }
+
+    #[test]
+    fn radial_state_preserves_on_foot_and_cinematic_controls() {
+        let cfg = default_bindings();
+        for vk in [0xA0, 0xA2, 0x20, b'W', b'S'] {
+            let keys = [ks(vk)];
+            assert_eq!(
+                eval_buttons(&cfg, &keys, 0, false, false, true, true),
+                eval_buttons(&cfg, &keys, 0, false, false, true, false)
+            );
+        }
+        assert_eq!(eval_buttons(&cfg, &[ks(0x20)], 0, true, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &[ks(0x20)], 0, true, false, true, false), A);
     }
 }

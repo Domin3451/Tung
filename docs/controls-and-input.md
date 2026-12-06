@@ -12,6 +12,36 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - **Capture mouse:** Wait for startup shader compilation to finish, then **left-click inside the game window** (when no controller is active, or anytime when `LARP_CONTROLS=mnk`).
 - **Release mouse:** Press **`F10`** (opens the settings overlay) or **`Alt+Tab`** out of the window.
 
+### Enabling the Direct Mouse Camera
+
+The optional direct camera sends mouse movement to the game's camera instead of
+emulating the right stick, without stick dead zones, smoothing, or acceleration.
+It supports game build 1.0.2.1 and is off by default.
+
+For a packaged runtime using `Larp\bin\launch.ps1`, add these assignments to its
+environment-variable block, **after** any code that clears `LARP_*` variables and
+**before** `Start-Process` starts `larp.exe`. Replace existing assignments for the
+same variables so they are not overwritten later:
+
+```powershell
+$env:LARP_CONTROLS = 'mnk'
+$env:LARP_MOUSE_CAMERA = 'direct'
+$env:LARP_PROMPTS = 'keys'
+```
+
+Restart the game, then click inside its window to capture the mouse. The startup
+log confirms activation with `mouse camera: direct 1:1 camera hook installed`.
+If the game's camera function does not match the supported build, the log warns
+that the mouse stays on the right stick.
+
+For W/S gas and brake as well, enable keyboard driving as described below. An
+existing `keyboard_driving` entry in `controls.ini` overrides
+`LARP_KEYBOARD_DRIVING`, so set that entry to `1` if present.
+
+Alternatively, the [Windows launcher templates](launchers/README.md) include
+`3-Play-SeriesX-KBM.bat` and `3-Play-SeriesS-KBM.bat`, which already enable the
+direct camera, keyboard driving, and PC key prompts.
+
 ### Default PC Keyboard & Mouse Bindings
 
 | Action | Default Key / Mouse Button | Xbox Equivalent |
@@ -43,6 +73,11 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 - **No vehicle camera auto-center** (`vehicle_auto_center = 0`, or `LARP_VEHICLE_AUTO_CENTER=0`): in a vehicle the camera stays where you left it.
 
 Both need build 1.0.2.1 (checked at start) and change nothing when left off.
+
+With `LARP_MOUSE_CAMERA=direct`, opening the weapon, equipment, or radio wheel
+restores the normal button bindings (including Shift/A, Ctrl/LS, and Space/X) and
+pauses vehicle lean while keyboard driving is enabled. W/S still control gas/brake;
+closing the wheel restores the driving bindings automatically, without toggling F5.
 
 ### Customizing Keybinds & Sensitivity (`controls.ini`)
 `controls.ini` is **optional** (defaults work automatically without creating it). To customize bindings or sensitivity:
