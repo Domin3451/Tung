@@ -889,6 +889,11 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
+/// The file a request reads (empty for a memory source), for the log.
+fn source_path(request: &Request) -> &str {
+    file_id(request).map_or("", store::FileId::path)
+}
+
 /// Says why a request failed; its result.
 fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
     tracing::warn!(
@@ -899,6 +904,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
         intermediate_size = request.intermediate_size,
         tag = request.tag,
         name = text(request.name),
+        path = source_path(request),
         hr = format_args!("{:#010x}", hr as u32),
         "dstorage: request failed: {why}"
     );
@@ -1044,7 +1050,16 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+        None => {
+            // Inflated beside and copied in: zlib reads back what it has
+            // written (the matches' window, the trailer's Adler-32), so a
+            // destination touched by another thread while it runs (title or
+            // GPU-visible memory) fails a stream whose bytes are good.
+            let mut beside = vec![0u8; out.len()];
+            let n = inflate(source, &mut beside).map_err(|hr| fail(request, hr, "zlib"))?;
+            out[..n].copy_from_slice(&beside[..n]);
+            Ok(n)
+        }
     }
 }
 

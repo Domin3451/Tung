@@ -387,6 +387,13 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    /// The path the title opened the file by.
+    pub(crate) fn path(&self) -> &str {
+        &self.path
+    }
+}
+
+impl FileId {
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
