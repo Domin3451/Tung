@@ -40,8 +40,14 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 
@@ -60,6 +66,92 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
     "info"
 };
 
+static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
+
+#[derive(Clone, Copy)]
+struct FileSink;
+
+struct FileWriter;
+
+impl<'a> MakeWriter<'a> for FileSink {
+    type Writer = FileWriter;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        FileWriter
+    }
+}
+
+impl Write for FileWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Some(lock) = LOG_FILE.get() {
+            let mut file = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = file.write_all(buf);
+            let _ = file.flush();
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(lock) = LOG_FILE.get() {
+            let mut file = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = file.flush();
+        }
+        Ok(())
+    }
+}
+
+/// Rotates an existing `path` to `<path>.old` and opens `path` for writing.
+/// If rotation fails (e.g. `<path>.old` is locked or cannot be replaced),
+/// falls back to appending without truncating so the previous run's log is
+/// never lost.
+fn open_rotated(path: &Path) -> std::io::Result<File> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut rotated = true;
+    if path.exists() {
+        let mut old = path.as_os_str().to_os_string();
+        old.push(".old");
+        let old = PathBuf::from(old);
+        if old.is_file() {
+            let _ = std::fs::remove_file(&old);
+        }
+        if std::fs::rename(path, &old).is_err() {
+            rotated = false;
+        }
+    }
+    if rotated {
+        OpenOptions::new().create(true).write(true).truncate(true).open(path)
+    } else {
+        OpenOptions::new().create(true).append(true).open(path)
+    }
+}
+
+/// Starts mirroring all `tracing` events into `default_path` (rotating any
+/// previous file to `<path>.old`), unless `LARP_LOG_FILE=0`/`off`/`none`.
+/// Setting `LARP_LOG_FILE=<path>` overrides `default_path`.
+pub fn log_to_file(default_path: &Path) -> Option<PathBuf> {
+    let target = match std::env::var("LARP_LOG_FILE") {
+        Ok(v) => {
+            let t = v.trim();
+            if t.is_empty()
+                || t == "0"
+                || t.eq_ignore_ascii_case("off")
+                || t.eq_ignore_ascii_case("none")
+            {
+                return None;
+            }
+            PathBuf::from(t)
+        }
+        Err(_) => default_path.to_path_buf(),
+    };
+    let file = open_rotated(&target).ok()?;
+    let _ = LOG_FILE.set(Mutex::new(file));
+    Some(target)
+}
+
 pub fn init() {
     let filter = std::env::var("LARP_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
@@ -74,5 +166,64 @@ pub fn init() {
                 .with_target(true)
                 .with_writer(std::io::stderr),
         )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_target(true)
+                .with_writer(FileSink),
+        )
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_rotated_moves_previous_log_to_old() {
+        let dir = std::env::temp_dir().join(format!("larp-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("larp.log");
+        let old = dir.join("larp.log.old");
+
+        {
+            let mut f = open_rotated(&path).unwrap();
+            writeln!(f, "run-1").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "run-1");
+        assert!(!old.exists());
+
+        {
+            let mut f = open_rotated(&path).unwrap();
+            writeln!(f, "run-2").unwrap();
+        }
+        assert_eq!(std::fs::read_to_string(&old).unwrap().trim(), "run-1");
+        assert_eq!(std::fs::read_to_string(&path).unwrap().trim(), "run-2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_rotated_appends_instead_of_truncating_when_rename_fails() {
+        let dir = std::env::temp_dir().join(format!("larp-log-fail-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("larp.log");
+        let old = dir.join("larp.log.old");
+
+        {
+            let mut f = open_rotated(&path).unwrap();
+            writeln!(f, "run-1").unwrap();
+        }
+        // Block rotation with a non-empty directory at `<path>.old`.
+        std::fs::create_dir_all(old.join("blocker")).unwrap();
+        {
+            let mut f = open_rotated(&path).unwrap();
+            writeln!(f, "run-2").unwrap();
+        }
+        let contents = std::fs::read_to_string(&path).unwrap();
+        assert!(contents.contains("run-1"), "previous log lost: {contents}");
+        assert!(contents.contains("run-2"), "new log missing: {contents}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

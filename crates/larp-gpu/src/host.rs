@@ -14461,6 +14461,22 @@ unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
 
+/// Borderless window style: strips the overlapped frame and sets `WS_POPUP`
+/// so Wine/Wayland/KWin compositors treat it as a true borderless fullscreen
+/// surface while keeping the current visibility bits intact.
+fn borderless_style(style: isize) -> isize {
+    let frame = WS_OVERLAPPEDWINDOW.0 as isize;
+    let popup = WS_POPUP.0 as isize;
+    (style & !frame) | popup
+}
+
+/// Restored windowed style: takes the saved style but preserves the window's
+/// live `WS_VISIBLE` state so exiting borderless never hides a visible window.
+fn restored_style(saved: isize, current: isize) -> isize {
+    let visible = WS_VISIBLE.0 as isize;
+    (saved & !visible) | (current & visible)
+}
+
 /// Makes `hwnd` a borderless window over the monitor it is on, or, if it
 /// is one, puts back its frame, place and size. On the window's thread.
 fn switch_borderless(hwnd: HWND) {
@@ -14470,7 +14486,8 @@ fn switch_borderless(hwnd: HWND) {
     // SAFETY: our caller's window, on its own thread; plain calls on it.
     unsafe {
         if let Some(was) = was.filter(|w| w.hwnd == hwnd.0 as usize) {
-            SetWindowLongPtrW(hwnd, GWL_STYLE, was.style);
+            let current = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(hwnd, GWL_STYLE, restored_style(was.style, current));
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, was.ex_style);
             let _ = SetWindowPlacement(hwnd, &was.placement);
             // The frame put back is drawn; also drop HWND_TOPMOST if composed borderless set it.
@@ -14493,9 +14510,8 @@ fn switch_borderless(hwnd: HWND) {
         }
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let frame = WS_OVERLAPPEDWINDOW.0 as isize;
         let edges = (WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE).0 as isize;
-        SetWindowLongPtrW(hwnd, GWL_STYLE, style & !frame);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, borderless_style(style));
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style & !edges);
         let m = monitor.rcMonitor;
         // Only trim 1px off borderless height when the swap chain exceeds the monitor's
@@ -14587,3 +14603,27 @@ fn pump() {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+#[cfg(test)]
+mod fullscreen_tests {
+    use super::*;
+
+    #[test]
+    fn borderless_style_drops_frame_sets_popup_and_is_idempotent() {
+        let initial = (WS_OVERLAPPEDWINDOW | WS_VISIBLE).0 as isize;
+        let once = borderless_style(initial);
+        assert_eq!(once & (WS_OVERLAPPEDWINDOW.0 as isize), 0);
+        assert_ne!(once & (WS_POPUP.0 as isize), 0);
+        assert_ne!(once & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(borderless_style(once), once);
+    }
+
+    #[test]
+    fn restored_style_preserves_live_visibility() {
+        let saved_hidden = WS_OVERLAPPEDWINDOW.0 as isize;
+        let current_visible = (WS_POPUP | WS_VISIBLE).0 as isize;
+        let restored = restored_style(saved_hidden, current_visible);
+        assert_ne!(restored & (WS_VISIBLE.0 as isize), 0);
+        assert_eq!(restored & (WS_OVERLAPPEDWINDOW.0 as isize), saved_hidden);
+    }
+}

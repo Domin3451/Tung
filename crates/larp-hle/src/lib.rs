@@ -67,6 +67,7 @@ pub use larp_gpu::tableslots;
 pub use larp_gpu::rootsize;
 pub use larp_gpu::pager;
 pub use larp_gpu::pieces;
+pub use larp_gpu::set_stall_log_dir;
 pub use larp_gpu::streamed;
 pub use larp_gpu::tablefill;
 pub use larp_gpu::texevents;

@@ -289,3 +289,33 @@ fn pipeline_blobs_switch_turns_off_only_on_zero_or_off() {
     assert!(!blobs_switch(Some(" 0 ")));
     assert!(!blobs_switch(Some("OFF")));
 }
+
+#[test]
+fn vkd3d_app_cache_switch_trims_and_parses_zero_or_off() {
+    assert!(vkd3d_app_cache_switch(None));
+    assert!(vkd3d_app_cache_switch(Some("1")));
+    assert!(vkd3d_app_cache_switch(Some("")));
+    assert!(!vkd3d_app_cache_switch(Some("0")));
+    assert!(!vkd3d_app_cache_switch(Some(" 0 ")));
+    assert!(!vkd3d_app_cache_switch(Some(" off ")));
+}
+
+#[test]
+fn warmup_skips_on_disk_compute_when_requested() {
+    let scratch = Scratch::new();
+    let store = Store::new(&scratch.0, Scope::Wine { pix: false, vkd3d: Some("0123456789abcdef") });
+    write(store.entries.as_deref().unwrap(), PSO, BLOB_A, false);
+    let (result, skipped) = unless_on_disk(true, || {
+        pipeline_in(
+            Some(&store),
+            PSO,
+            "compute",
+            |_| -> windows::core::Result<Arc<[u8]>> {
+                panic!("on-disk compute pipeline should be skipped when warming is true");
+            },
+            |pso| Ok(pso.clone()),
+        )
+    });
+    assert!(skipped);
+    assert_eq!(result.unwrap_err().code(), E_ABORT);
+}

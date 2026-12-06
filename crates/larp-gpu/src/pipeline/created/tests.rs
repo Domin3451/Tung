@@ -28,7 +28,7 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        for file in [FILE, SHADERS_FILE, QUADS_FILE] {
+        for file in [FILE, SHADERS_FILE, QUADS_FILE, USED_FILE] {
             let _ = std::fs::remove_file(self.0.join(file));
         }
         let _ = std::fs::remove_dir(&self.0);
@@ -212,4 +212,36 @@ fn catalog_shares_registered_shader_payloads() {
         );
     }
     println!("concurrent registration: two recipes, one stored record for their shared container");
+}
+
+#[test]
+fn used_pipelines_round_trip_and_deduplicate() {
+    let scratch = TestDir::new();
+    let dir = scratch.0.as_path();
+    let noted = Mutex::new(Some(Noted::default()));
+    let mut disk = None;
+
+    {
+        let mut guard = noted.lock().unwrap();
+        let n = guard.as_mut().unwrap();
+        for key in ["aaaa", "bbbb", "aaaa"] {
+            if n.used.insert(key.to_owned()) {
+                n.fresh_used.push(key.to_owned());
+            }
+        }
+    }
+    assert_eq!(save_to(dir, &mut disk, &noted, append_shaders).unwrap().unwrap(), (0, 0));
+    assert_eq!(read_used(dir), HashSet::from(["aaaa".to_owned(), "bbbb".to_owned()]));
+
+    // Simulate next run saving an already-recorded key plus one new key.
+    let mut disk2 = None;
+    let noted2 = Mutex::new(Some(Noted {
+        used: HashSet::from(["bbbb".to_owned(), "cccc".to_owned()]),
+        fresh_used: vec!["bbbb".to_owned(), "cccc".to_owned()],
+        ..Default::default()
+    }));
+    assert_eq!(save_to(dir, &mut disk2, &noted2, append_shaders).unwrap().unwrap(), (0, 0));
+    let raw = std::fs::read_to_string(dir.join(USED_FILE)).unwrap();
+    let lines: Vec<_> = raw.lines().collect();
+    assert_eq!(lines, vec!["aaaa", "bbbb", "cccc"]);
 }

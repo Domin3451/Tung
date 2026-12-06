@@ -158,7 +158,7 @@ fn store() -> Option<&'static Store> {
 /// creations are still read and written. Under Wine with Mesa RADV on
 /// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
 /// the GPU where the same pipelines made anew did not (#732).
-fn blobs_on() -> bool {
+pub(crate) fn blobs_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
@@ -269,8 +269,18 @@ const APP_CACHE: &str = "pipeline_library_app_cache";
 /// data and the pipeline's SPIR-V (`vkd3d_serialize_pipeline_state`).
 /// vkd3d-proton reads `VKD3D_CONFIG` once, when the first
 /// device is made, from this process's environment.
+/// `LARP_VKD3D_APP_CACHE`: `0` or `off` leaves `VKD3D_CONFIG` unchanged; unset
+/// or any other value adds `pipeline_library_app_cache` under Wine.
+fn vkd3d_app_cache_switch(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
+}
+
 pub(crate) fn prepare_host() {
     if DIR.get().is_none() || !crate::host::on_wine() {
+        return;
+    }
+    if !vkd3d_app_cache_switch(std::env::var("LARP_VKD3D_APP_CACHE").ok().as_deref()) {
+        tracing::info!("vkd3d-proton: LARP_VKD3D_APP_CACHE=0 set, leaving VKD3D_CONFIG unchanged");
         return;
     }
     let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
@@ -397,11 +407,12 @@ thread_local! {
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
-/// graphics or mesh pipeline [`pipeline`] is asked for on this thread
-/// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
+/// pipeline [`pipeline`] is asked for on this thread meanwhile is not
+/// created if its entry is on disk or queued for the writer
+/// ([`Store::on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
-/// its blob alone (`super::make`): at a start after the first, every one.
+/// its blob alone (`super::make`): at a start after the first, every one
+/// not marked for preloading.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
     WARMING.set((warming, false));
     let made = make();
@@ -546,7 +557,7 @@ fn pipeline_in<T>(
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
