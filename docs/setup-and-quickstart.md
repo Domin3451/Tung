@@ -10,6 +10,10 @@ To run the game, you need **two things**:
 1. **Your unpacked game folder** containing `game_scarlett_master.exe`, the `.rpf` archives (`appdata0.rpf`, `common.rpf`, `levels.rpf`, etc.), and `data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes).
 2. **The full Larp runtime folder** (which includes `configure.cmd`, `series-s.cmd`, `series-x.cmd`, `options.ini`, `bin\dlss\`, `bin\fsr\`, `bin\shader-replace\`, and `bin\SDL3.dll`).
 
+> [!NOTE]
+> **Optional GUI Launcher (`larp-launcher.exe`):**
+> You can also place `larp-launcher.exe` inside `Larp\` or `Larp\bin\` alongside your FULL package to configure game/save/cache folders (click or drag-and-drop), apply `1024`/`2048` MiB or default NVIDIA shader heap profiles via UAC, pick `Series X` / `Series S`, `--stream-budget`, `LARP_PIPELINE_WAIT_MS`, and `LARP_SKIP_INTRO` presets from GPU detection, verify/install official Microsoft D3D12, NVIDIA DLSS, or AMD FSR binaries, clear derived shader caches safely, and bundle `zip-logs` diagnostics across all 9 supported languages without modifying `larp.exe` CLI behaviour.
+
 > [!WARNING]
 > **Do not run `larp.exe` in an empty folder!**
 > Downloading *only* `larp.exe` from GitHub Releases without the base Larp folder structure will fail immediately with:

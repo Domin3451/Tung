@@ -52,6 +52,8 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
 5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
+> **Optional GUI Launcher (`larp-launcher.exe`):** Drop `larp-launcher.exe` into your `Larp\` or `Larp\bin\` folder for a 9-language visual launcher (`eframe`/`egui` + `wgpu`, Light/Dark/System themes) with click/drag-and-drop folder selection, DXGI VRAM `Series X`/`Series S`, `--stream-budget`, `LARP_PIPELINE_WAIT_MS`, and `LARP_SKIP_INTRO` presets, persistent UAC NVIDIA shader heap controls (`1024`/`2048` MiB / Reset), Authenticode-verified official D3D12 / NVIDIA DLSS / AMD FSR SDK installers, safe derived-cache clearing, and exit-code crash diagnostics + `zip-logs`. CLI scripts and `larp.exe` flags stay untouched.
+
 ---
 
 ## Fast Self-Diagnosis (Most Common Issues)
@@ -87,6 +89,8 @@ Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver ver
 ## What's Added in This Fork
 
 Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into `larp.exe`:
+
+- **Standalone GUI Launcher (`apps/larp-launcher` / `larp-launcher.exe`)** — optional 9-language desktop launcher (`eframe`/`egui` + `wgpu`, `MIT OR Apache-2.0`) featuring a Darner-inspired neon dark palette (`GPL-3.0-or-later`), daylight & OS-synced themes, guided setup & Authenticode SDK flow inspired by Foxhound (`readmet3xt-lab/foxhound`, `GPL-3.0-or-later`), click/drag-and-drop game folder selection, `LARP_PIPELINE_WAIT_MS` and `LARP_SKIP_INTRO` presets, persistent NVIDIA `nv-profile` controls, official Microsoft D3D12 / NVIDIA DLSS / AMD FSR installers, safe derived-cache cleanup, and crash exit diagnostics + `zip-logs`.
 
 - **Phone Call & Voice Audio Fix (`xapu.dll` + `acphal.dll` + XMA2)** — full `DECODE_CONVERT_OPUS` and `CONVERT_PCM` sample-rate/pitch conversion, unaligned output safety, `ApuHeapGetState`, and XMA2 overlap-buffer carry/resume so in-game phone calls play cleanly.
 - **Custom Output Resolution Fix (`1440p` / `1080p` / `936p` / `720p`)** — prevents the `System Init` Frame 0 (`+0x247AF2D`) assert when setting custom output resolutions in `settings.ini` or `F10`.
