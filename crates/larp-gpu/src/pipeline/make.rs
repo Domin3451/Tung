@@ -338,12 +338,11 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
-        if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
-            && let Some(budget) = pipeline_wait_budget()
-        {
+        let allow_budget =
+            !p.lasting() && (pipeline_wait_multi_drop() || !p.dropped_once.load(Ordering::Relaxed));
+        if allow_budget && let Some(budget) = pipeline_wait_budget() {
             wait_budgeted(p, frame, budget);
-            if p.made.get().is_none() {
+            if p.made.get().is_none() && !pipeline_wait_multi_drop() {
                 // This pipeline has now lost a draw to the budget once;
                 // the next ask waits in full (below), so an unknown
                 // one-time draw can only be lost once, never forever.
@@ -364,6 +363,27 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     let ms = raw?.trim().parse::<u64>().ok()?;
     (ms > 0).then(|| Duration::from_millis(ms))
+}
+
+fn parse_multi_drop(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"))
+}
+
+/// Opt-in (`LARP_PIPELINE_WAIT_MULTI_DROP=1`): when `LARP_PIPELINE_WAIT_MS` is
+/// set, keep using the per-frame wait budget for non-lasting pipelines across
+/// subsequent frames instead of falling back to a full blocking wait after the
+/// first drop (`dropped_once`). `Pending::lasting` pipelines still wait in full.
+fn pipeline_wait_multi_drop() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_multi_drop(std::env::var("LARP_PIPELINE_WAIT_MULTI_DROP").ok().as_deref());
+        if on {
+            tracing::info!(
+                "pipelines: non-lasting graphics pipelines keep per-frame wait budget across frames (LARP_PIPELINE_WAIT_MULTI_DROP=1)"
+            );
+        }
+        on
+    })
 }
 
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
@@ -1423,5 +1443,16 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn parse_multi_drop_handles_opt_in_values() {
+        assert!(!parse_multi_drop(None));
+        assert!(!parse_multi_drop(Some("")));
+        assert!(!parse_multi_drop(Some("0")));
+        assert!(!parse_multi_drop(Some("false")));
+        assert!(parse_multi_drop(Some("1")));
+        assert!(parse_multi_drop(Some(" true ")));
+        assert!(parse_multi_drop(Some("ON")));
     }
 }

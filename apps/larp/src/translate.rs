@@ -173,10 +173,14 @@ pub fn run(
     pipelines: bool,
     list: bool,
     jobs: Option<usize>,
+    save_cache: bool,
 ) -> Result<()> {
     let paths = crate::default_paths(paths)?;
     // As the layer does, with our replacements (`shader_replace`).
     shader_replace::open().map_err(anyhow::Error::msg)?;
+    if save_cache {
+        return warm_cache(paths, jobs);
+    }
     // `LARP_HOST_MAX_WAVE=32`: translate as for a host whose waves have
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("LARP_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
@@ -819,4 +823,88 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn warm_cache(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let cache_dir = cfg.cache_subdir("shaders")?;
+    larp_hle::modules::d3d12x::use_shader_cache(cache_dir.clone());
+    larp_hle::modules::d3d12x::probe_shader_cache_host();
+    println!("shader cache {}", cache_dir.display());
+    println!(
+        "host probe   wave32={} view_heap_limit={} view_title_limit={}",
+        larp_shader::emit::host_uses_wave32(),
+        larp_shader::emit::view_heap_limit(),
+        larp_shader::emit::view_title_limit()
+    );
+    let threads =
+        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    let started = std::time::Instant::now();
+    let seen = Mutex::new(HashSet::<[u8; 32]>::new());
+    let done = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    let mut total_found = 0usize;
+    for root in &paths {
+        for entry in walkdir::WalkDir::new(root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE {
+                continue;
+            }
+            let Ok(data) = std::fs::read(entry.path()) else {
+                continue;
+            };
+            let work = sources(&data);
+            if work.is_empty() {
+                continue;
+            }
+            total_found += work.len();
+            println!(
+                "scanning     {} ({} containers, {} threads)",
+                entry.path().display(),
+                work.len(),
+                threads
+            );
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..threads.min(work.len()) {
+                    s.spawn(|| {
+                        while let Some(src) = work.get(next.fetch_add(1, Ordering::Relaxed)) {
+                            let Some(bytes) = src.bytes() else {
+                                continue;
+                            };
+                            let hash = *blake3::hash(&bytes).as_bytes();
+                            if !lock(&seen).insert(hash) {
+                                continue;
+                            }
+                            if larp_hle::modules::d3d12x::warm_shader(&bytes).is_err() {
+                                failed.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n.is_multiple_of(2000) {
+                                let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_counts();
+                                println!(
+                                    "progress     {n} unique ({hits} cached, {misses} newly translated, {} failed, {:.1}s)",
+                                    failed.load(Ordering::Relaxed),
+                                    started.elapsed().as_secs_f64()
+                                );
+                            }
+                        }
+                    });
+                }
+            });
+        }
+    }
+    let (hits, misses) = larp_hle::modules::d3d12x::shader_cache_counts();
+    println!(
+        "done         {} unique of {} containers: {} already cached, {} newly translated, {} failed in {:.1}s",
+        done.load(Ordering::Relaxed),
+        total_found,
+        hits,
+        misses,
+        failed.load(Ordering::Relaxed),
+        started.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
