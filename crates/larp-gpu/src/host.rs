@@ -1909,7 +1909,11 @@ fn create() -> windows::core::Result<Host> {
         let pix = native
             && (crate::pix::capturing() || GetModuleHandleW(w!("WinPixGpuCapturer.dll")).is_ok());
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+        // The card `adapter` picks (#617), else DXGI's first.
+        match crate::adapter::chosen_adapter() {
+            Some(adapter) => D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
@@ -1963,7 +1967,19 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
-        tracing::info!("host device: D3D12 device made");
+        match adapter.as_ref().and_then(|adapter| adapter.GetDesc1().ok()) {
+            Some(desc) => {
+                let luid = desc.AdapterLuid;
+                tracing::info!(
+                    adapter = %crate::adapter::name_of(&desc),
+                    vendor = format_args!("{:#06x}", desc.VendorId),
+                    dedicated_mb = desc.DedicatedVideoMemory >> 20,
+                    luid = format_args!("{:08x}:{:08x}", luid.HighPart, luid.LowPart),
+                    "host device: D3D12 device made"
+                );
+            }
+            None => tracing::info!("host device: D3D12 device made"),
+        }
         Ok(Host {
             device,
             queues: [queue, compute],

@@ -311,15 +311,10 @@ fn requirements(sl: &Sl, feature: u32) -> String {
     )
 }
 
+/// The card the host device is made on (`crate::adapter`), not always
+/// DXGI's first.
 fn default_adapter() -> Option<(String, windows::Win32::Foundation::LUID)> {
-    // SAFETY: plain factory and adapter queries.
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let adapter = factory.EnumAdapters1(0).ok()?;
-        let desc = adapter.GetDesc1().ok()?;
-        let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
-        Some((String::from_utf16_lossy(&desc.Description[..len]), desc.AdapterLuid))
-    }
+    crate::adapter::device_card()
 }
 
 unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
