@@ -308,3 +308,32 @@ fn truncated_or_empty_blob_is_not_indexed_and_gets_replaced_by_writer() {
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
 }
+
+#[test]
+fn scan_on_disk_ignores_malformed_bucket_names() {
+    let scratch = Scratch::new();
+    let probe = disk(&scratch.0, A);
+    let dir = probe.entries.as_deref().unwrap().to_path_buf();
+    drop(probe);
+
+    let payload = [header(BLOB_A).as_slice(), BLOB_A].concat();
+    let bad_cases = [
+        ("0", "123456789abcdef0123456789abcdef"),
+        ("zz", "23456789abcdef0123456789abcdef"),
+        ("AB", "23456789abcdef0123456789abcdef"),
+    ];
+    for (bucket, file) in bad_cases {
+        let bdir = dir.join(bucket);
+        fs::create_dir_all(&bdir).unwrap();
+        fs::write(bdir.join(file), &payload).unwrap();
+    }
+
+    let store = disk(&scratch.0, A);
+    assert!(!store.on_disk(PSO));
+    assert!(!store.on_disk("zz23456789abcdef0123456789abcdef"));
+    assert!(!store.on_disk("AB23456789abcdef0123456789abcdef"));
+
+    write(&dir, PSO, BLOB_A, false);
+    let reopened = disk(&scratch.0, A);
+    assert!(reopened.on_disk(PSO));
+}

@@ -101,7 +101,7 @@ fn scan_on_disk(dir: &Path) -> HashSet<String> {
     for bucket in buckets.flatten() {
         let bname = bucket.file_name();
         let Some(bstr) = bname.to_str() else { continue };
-        if bstr.len() > 2 {
+        if bstr.len() != 2 || !bstr.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             continue;
         }
         let Ok(files) = std::fs::read_dir(bucket.path()) else { continue };
