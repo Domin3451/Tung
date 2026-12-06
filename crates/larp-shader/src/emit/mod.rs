@@ -397,10 +397,10 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
 /// program.
 fn translated_program(c: &Container) -> Result<NativeProgram, ShaderError> {
-    let dxil = c
-        .part(FourCC::DXIL)
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    crate::native_programs(dxil.data)?
+    if c.part(FourCC::DXIL).is_none() && c.part(FourCC(*b"ACCC")).is_none() {
+        return Err(ShaderError::Malformed("no DXIL part"));
+    }
+    crate::container_programs(c)?
         .into_iter()
         .find(|p| {
             matches!(

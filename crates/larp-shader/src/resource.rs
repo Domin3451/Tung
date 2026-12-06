@@ -1181,6 +1181,9 @@ impl<'a> Tracer<'a> {
         if let Some(source) = self.loaded(words) {
             return Ok(source);
         }
+        if let Some(source) = self.raw_view(words) {
+            return Ok(source);
+        }
         if let [lo, hi, Term::Const(w2), Term::Const(w3)] = *words {
             let (mut hi, mut bits) = (hi, 0);
             while let Term::Value(v) = hi
@@ -2098,6 +2101,36 @@ impl<'a> Tracer<'a> {
         Ok(out)
     }
 
+    /// A loaded buffer descriptor made raw, as AMD FidelityFX's precompiled
+    /// programs do before a byte-addressed access: the stride cleared
+    /// (`s_and_b32 w1, 0xc000ffff`), the record count times the stride
+    /// (`s_mul_i32 w2, ..`) and the out-of-bounds mode set to raw
+    /// (`s_or_b32 (s_and_b32 w3, 0xcfffffff), 0x30000000`). Without an index
+    /// operand the stride never enters an address, so the view is the one
+    /// loaded.
+    // shortcut: bounds are the host view's, as for any loaded descriptor.
+    fn raw_view(&self, words: &[Term]) -> Option<Source> {
+        let [w0, Term::Value(w1), Term::Value(w2), Term::Value(w3)] = *words else {
+            return None;
+        };
+        let masked = |v: Value, mask: u32| match self.sop2(v, &["s_and_b32"]) {
+            Some((_, [x, Term::Const(m)] | [Term::Const(m), x])) if m == mask => Some(x),
+            _ => None,
+        };
+        let x1 = masked(w1, 0xc000_ffff)?;
+        let (_, [a, b]) = self.sop2(w2, &["s_mul_i32"])?;
+        let (_, [x3, Term::Const(0x3000_0000)] | [Term::Const(0x3000_0000), x3]) =
+            self.sop2(w3, &["s_or_b32"])?
+        else {
+            return None;
+        };
+        let Term::Value(x3) = x3 else { return None };
+        let x3 = masked(x3, 0xcfff_ffff)?;
+        [a, b]
+            .into_iter()
+            .find_map(|x2| self.loaded(&[w0, x1, x2, x3]))
+    }
+
     /// Consecutive dwords of one scalar load.
     fn loaded(&self, words: &[Term]) -> Option<Source> {
         let Term::Value(v0) = words[0] else {
@@ -2363,8 +2396,24 @@ fn copy_source(inst: &Inst, k: usize) -> Option<Moved> {
     if inst.name() == "s_movk_i32" {
         return Some(Moved::Const(i32::from((*imm)? as i16) as u32));
     }
+    let konst = |op: &Operand| match *op {
+        Operand::Const(c) => inline(c),
+        Operand::Literal(x) => Some(x),
+        _ => None,
+    };
+    // A bit mask of constant width and offset (a sampler's dword AMD
+    // FidelityFX builds).
+    if inst.name() == "s_bfm_b32" {
+        let (width, offset) = (konst(src.first()?)? & 31, konst(src.get(1)?)? & 31);
+        return Some(Moved::Const((1u32 << width).wrapping_sub(1) << offset));
+    }
     let src = src.first()?;
     match (inst.name(), *src) {
+        // A 32-bit literal of a 64-bit move: dword 1 is 0 for one without
+        // the sign bit, however it is extended.
+        ("s_mov_b64", Operand::Literal(x)) if x >> 31 == 0 => {
+            Some(Moved::Const(if k == 0 { x } else { 0 }))
+        }
         ("s_mov_b32" | "s_mov_b64", Operand::Scalar { code, .. }) if code != NULL => {
             inst.read(Reg::S(code + k as u8)).map(Moved::Value)
         }

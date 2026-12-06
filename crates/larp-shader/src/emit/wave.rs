@@ -143,6 +143,11 @@ pub(crate) enum Shape {
 pub(crate) struct Section {
     pub end: usize,
     pub shapes: HashMap<Value, Shape>,
+    /// `v_readlane` of a constant lane after the restore, by instruction index: the
+    /// shape of the scalar it reads. The compiler reads the last lane of a wave64
+    /// reduction there (the lower half's total ORed into every lane, so only lane 63
+    /// holds the whole wave's), which no lane-uniform shape describes.
+    pub reads: HashMap<usize, Shape>,
 }
 
 /// Every whole-wave section of `block`, by start index.
@@ -180,8 +185,44 @@ pub(crate) fn sections(p: &Program, block: usize) -> HashMap<usize, Section> {
         let Some(end) = end else {
             break;
         };
-        let shapes = simulate(&insts[i + 1..end], wave, saved);
-        out.insert(i, Section { end, shapes });
+        let (lanes, uni) = simulate(&insts[i + 1..end], wave, saved);
+        let mut reads = HashMap::new();
+        for (j, q) in insts.iter().enumerate().skip(end + 1) {
+            if q.name() != "v_readlane_b32" {
+                continue;
+            }
+            let Fields::Valu(v) = &q.fields else {
+                continue;
+            };
+            let (Some(&Operand::Vector { reg, .. }), Some(&lane)) = (v.src.first(), v.src.get(1))
+            else {
+                continue;
+            };
+            let l = match lane {
+                Operand::Const(c) => crate::resource::inline(c),
+                Operand::Literal(x) => Some(x),
+                _ => None,
+            };
+            if let Some(x) = q.read(Reg::V(reg))
+                && let Some(sh) = lanes
+                    .get(&x)
+                    .zip(l)
+                    .and_then(|(x, l)| x.get(l as usize).copied())
+                    // (a lane's own value is that lane's, not the reader's)
+                    .filter(|sym| !matches!(sym, Sym::Own(_)))
+                    .and_then(|sym| single(sym, wave))
+            {
+                reads.insert(j, (x, sh));
+            }
+        }
+        let shapes = shapes(lanes, uni, wave);
+        // (a value every lane holds alike is read as it leaves the section)
+        let reads = reads
+            .into_iter()
+            .filter(|(_, (x, _))| !shapes.contains_key(x))
+            .map(|(j, (_, sh))| (j, sh))
+            .collect();
+        out.insert(i, Section { end, shapes, reads });
         i = end + 1;
     }
     out
@@ -268,7 +309,10 @@ fn combine(op: Op, a: Sym, b: Sym) -> Sym {
     }
 }
 
-fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
+/// The lanes' values of the VGPR values a section writes, and its scalars.
+type Lanes = (HashMap<Value, Vec<Sym>>, HashMap<Value, Sym>);
+
+fn simulate(insts: &[Inst], wave: u32, saved: Value) -> Lanes {
     let all = if wave == 64 {
         u64::MAX
     } else {
@@ -289,7 +333,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten();
             let Some(k) = lo else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = (if name == "s_mov_b64" {
                 k
@@ -304,7 +348,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
                 .then(|| constant(inst))
                 .flatten()
             else {
-                return shapes(vec, uni, wave);
+                return (vec, uni);
             };
             exec = ((exec & 0xFFFF_FFFF) | ((k & 0xFFFF_FFFF) << 32)) & all;
             continue;
@@ -664,7 +708,7 @@ fn simulate(insts: &[Inst], wave: u32, saved: Value) -> HashMap<Value, Shape> {
             .collect();
         vec.insert(dst, merged);
     }
-    shapes(vec, uni, wave)
+    (vec, uni)
 }
 
 fn constant(inst: &Inst) -> Option<u64> {
@@ -700,7 +744,27 @@ fn shapes(
         u64::from(u32::MAX)
     };
     let mut out = HashMap::new();
-    let single = |s: Sym| match s {
+    for (v, s) in uni {
+        if let Some(sh) = single(s, wave) {
+            out.insert(v, sh);
+        }
+    }
+    for (v, lanes) in vec {
+        if let Some(sh) = per_lane(&lanes, all) {
+            out.insert(v, sh);
+        }
+    }
+    out
+}
+
+/// The shape of one value every lane holds alike.
+fn single(s: Sym, wave: u32) -> Option<Shape> {
+    let all = if wave == 64 {
+        u64::MAX
+    } else {
+        u64::from(u32::MAX)
+    };
+    match s {
         Sym::K(k) => Some(Shape::K(k)),
         Sym::Own(x) | Sym::Uni(x) => Some(Shape::Value(x)),
         Sym::Red {
@@ -718,18 +782,7 @@ fn shapes(
             high,
         } if lanes == all => Some(Shape::ActiveF64(lo, hi, mask, high)),
         _ => None,
-    };
-    for (v, s) in uni {
-        if let Some(sh) = single(s) {
-            out.insert(v, sh);
-        }
     }
-    for (v, lanes) in vec {
-        if let Some(sh) = per_lane(&lanes, all) {
-            out.insert(v, sh);
-        }
-    }
-    out
 }
 
 fn per_lane(lanes: &[Sym], all: u64) -> Option<Shape> {

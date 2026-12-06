@@ -11,7 +11,7 @@ use larp_shader::emit::host::{self, Host};
 use larp_shader::emit::{self, validator::Validator};
 use larp_shader::structure::{self, Atom, LaneExit};
 use larp_shader::{
-    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir, native_programs,
+    Container, FourCC, HwStage, NativeProgram, RootType, ShaderError, ir,
 };
 use larp_shader::{io, resource};
 
@@ -338,7 +338,8 @@ fn translate(
     let Ok(container) = Container::parse(&bytes) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
-    let Some(dxil) = container.part(FourCC::DXIL).map(|p| p.data) else {
+    // A FidelityFX container has its program in an `ACCC` part instead.
+    let Some(dxil) = container.part(FourCC::DXIL).or(container.part(FourCC(*b"ACCC"))).map(|p| p.data) else {
         return t.fail("no DXIL part (SM5 or older)".into(), example);
     };
     // `~`: the hash of the code alone; containers that differ only around
@@ -353,7 +354,7 @@ fn translate(
         }
         return;
     }
-    let programs = match native_programs(dxil) {
+    let programs = match larp_shader::container_programs(&container) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };

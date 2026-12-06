@@ -560,22 +560,7 @@ fn programs(fssm: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
             .as_chunks::<{ ENTRY_SIZE as usize }>()
             .0
             .iter()
-            .map(|e| UsedResource {
-                kind: match e[0] {
-                    0 => ResourceType::Srv,
-                    1 => ResourceType::Sampler,
-                    2 => ResourceType::Cbv,
-                    3 => ResourceType::Uav,
-                    n => ResourceType::Other(n),
-                },
-                root: RootType::from_raw(e[1].into()),
-                table_offset_dwords: le32(e, 4),
-                lower_bound: le32(e, 8),
-                stride: le32(e, 12),
-                dwords: e[16],
-                user_data: e[17],
-                slot: e[18],
-            })
+            .map(used_entry)
             .collect();
         // The record is in bounds, so its end is too.
         let stage_data = &payload[(start + RECORD_SIZE) as usize..];
@@ -708,6 +693,170 @@ fn ms_io(data: &[u8], lds_bytes: u32) -> Result<StageIo, ShaderError> {
         topology: info[7],
         lds_bytes,
     }))
+}
+
+/// A used-resource entry (20 B, the layout in the module notes).
+fn used_entry(e: &[u8; ENTRY_SIZE as usize]) -> UsedResource {
+    UsedResource {
+        kind: match e[0] {
+            0 => ResourceType::Srv,
+            1 => ResourceType::Sampler,
+            2 => ResourceType::Cbv,
+            3 => ResourceType::Uav,
+            n => ResourceType::Other(n),
+        },
+        root: RootType::from_raw(e[1].into()),
+        table_offset_dwords: le32(e, 4),
+        lower_bound: le32(e, 8),
+        stride: le32(e, 12),
+        dwords: e[16],
+        user_data: e[17],
+        slot: e[18],
+    }
+}
+
+/// The native programs of a container: those of its `DXIL` part, or, for a
+/// container precompiled without one (AMD FidelityFX's `ACCC` part), the
+/// compute program of its `FSPX` blob ([`fspx_programs`]). Empty for neither.
+pub fn container_programs(c: &crate::Container) -> Result<Vec<NativeProgram>, ShaderError> {
+    use crate::FourCC;
+    if let Some(dxil) = c.part(FourCC::DXIL) {
+        return native_programs(dxil.data);
+    }
+    match (c.part(FourCC(*b"ACCC")), c.part(FourCC::RTS0)) {
+        (Some(accc), Some(rts0)) => fspx_programs(accc.data, rts0.data),
+        _ => Ok(Vec::new()),
+    }
+}
+
+const FSPX_VERSION: u32 = 1;
+const FSPX_MAX_ENTRIES: usize = 32;
+const FSPX_INFO: u32 = 0;
+const FSPX_CODE: u32 = 6;
+const FSPX_RESOURCES: u32 = 7;
+const FSPX_FLAG_WAVE32: u32 = 0x10;
+const FSPX_USED: u32 = 0x41;
+const FSPX_END: u32 = 0x43;
+/// User SGPRs before the root signature's: the first root parameter
+/// arrives in s4.
+const FSPX_FIRST_USER_DATA: u32 = 4;
+
+/// The compute program of an `ACCC` part (AMD FidelityFX, precompiled with
+/// no `DXIL` part). Layout as observed (offsets from the part start):
+///
+/// ```text
+/// +0x00 "FSPX" u32 version (1), u32 entry count, u32 size; entries at
+///       +0x10, 16 B: u32 type, u32 offset, u32 size, u32 0
+/// type 0  28 B: u32 x3, u16 threads x, y, z, u16 flags (bit 4 wave32),
+///         u32 COMPUTE_PGM_RSRC1, u32 COMPUTE_PGM_RSRC2
+/// type 6  GFX10 code
+/// type 7  6 header dwords, then 8-dword entries: u32 tag, 5 dwords, u32 -1,
+///         u32 0; tag 0x41 a used resource (the FSSM layout), 0x42 not
+///         decoded, 0x43 the end
+/// ```
+///
+/// No root layout is stored: the root signature's parameters arrive in
+/// order from user SGPR 4 on, a table in one, constants in one per value, a
+/// root descriptor in two (checked against the user SGPR count of RSRC2).
+pub fn fspx_programs(accc: &[u8], rts0: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
+    if accc.get(0..4) != Some(b"FSPX") {
+        return Err(Malformed("ACCC part lacks FSPX magic"));
+    }
+    if u32_at(accc, 4)? != FSPX_VERSION {
+        return Err(Malformed("unknown FSPX version"));
+    }
+    let count = u32_at(accc, 8)? as usize;
+    if count > FSPX_MAX_ENTRIES {
+        return Err(Malformed("implausible FSPX entry count"));
+    }
+    let (mut info, mut code, mut resources) = (None, None, None);
+    for i in 0..count {
+        let at = 0x10 + 16 * i;
+        let blob = bytes(accc, u32_at(accc, at + 4)?.into(), u32_at(accc, at + 8)?.into())
+            .ok_or(Malformed("FSPX entry out of bounds"))?;
+        match u32_at(accc, at)? {
+            FSPX_INFO => info = Some(blob),
+            FSPX_CODE => code = Some(blob),
+            FSPX_RESOURCES => resources = Some(blob),
+            _ => {}
+        }
+    }
+    let (Some(info), Some(code)) = (info, code) else {
+        return Err(Malformed("FSPX without program info or code"));
+    };
+    let half = |at: usize| -> Result<u32, ShaderError> {
+        info.get(at..at + 2)
+            .map(|b| u32::from(u16::from_le_bytes([b[0], b[1]])))
+            .ok_or(Malformed("FSPX program info out of bounds"))
+    };
+    let threads = [half(0xc)?, half(0xe)?, half(0x10)?];
+    let wave64 = half(0x12)? & FSPX_FLAG_WAVE32 == 0;
+    let rsrc1 = u32_at(info, 0x14)?;
+    let rsrc2 = u32_at(info, 0x18)?;
+    let granule = if wave64 { 4 } else { 8 };
+    let vgprs = ((rsrc1 & 0x3F) as u16 + 1) * granule;
+    if vgprs > 256 {
+        return Err(Malformed("implausible VGPR count"));
+    }
+
+    let mut used = Vec::new();
+    if let Some(r) = resources {
+        let mut at = 6 * 4;
+        while at + 32 <= r.len() {
+            match u32_at(r, at)? {
+                FSPX_USED => used.push(used_entry(r[at + 4..at + 24].try_into().unwrap())),
+                FSPX_END => break,
+                _ => {}
+            }
+            at += 32;
+        }
+    }
+
+    // RTS0: u32 version, parameter count, parameter offset, ...; a parameter
+    // is u32 type, visibility, offset of its data.
+    let nparams = u32_at(rts0, 4)? as usize;
+    if nparams > 64 {
+        return Err(Malformed("implausible root parameter count"));
+    }
+    let params = u32_at(rts0, 8)? as usize;
+    let mut layout = Vec::with_capacity(nparams);
+    let mut next = FSPX_FIRST_USER_DATA;
+    for slot in 0..nparams {
+        let at = params + 12 * slot;
+        let data = u32_at(rts0, at + 8)? as usize;
+        let (root, sgprs, base_register) = match u32_at(rts0, at)? {
+            // A table: its first range's base register.
+            0 => {
+                let ranges = u32_at(rts0, data + 4)? as usize;
+                (RootType::Table, 1, u32_at(rts0, ranges + 8).unwrap_or(0))
+            }
+            1 => (RootType::Constants, u32_at(rts0, data + 8)?, u32_at(rts0, data)?),
+            2..=4 => (RootType::Descriptor, 2, u32_at(rts0, data)?),
+            _ => return Err(Malformed("unknown root parameter type")),
+        };
+        layout.push(RootParam {
+            root,
+            table_offset_dwords: 0,
+            sgprs,
+            base_register,
+            user_data: u8::try_from(next).map_err(|_| Malformed("root signature past the user SGPRs"))?,
+            slot: slot as u8,
+        });
+        next += sgprs;
+    }
+    let io = ComputeIo { rsrc2, threads };
+    if next != u32::from(io.user_sgprs()) {
+        return Err(Malformed("FSPX root signature disagrees with the user SGPR count"));
+    }
+    Ok(vec![NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs,
+        layout,
+        used,
+        io: StageIo::Cs(io),
+        code: code.to_vec(),
+    }])
 }
 
 /// For entries already sized by `as_chunks`.

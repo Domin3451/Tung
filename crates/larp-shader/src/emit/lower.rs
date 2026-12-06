@@ -3065,6 +3065,62 @@ impl<'a> Lower<'a> {
         }
     }
 
+    /// The scalar a `v_readlane_b32` of a constant lane reads where its VGPR value was made by
+    /// `v_writelane_b32` of constant lanes, followed back to the write of that lane. Lane
+    /// writes and reads go by no EXEC, so in straight code the lane holds what was written.
+    /// (`None` past a join or any other write of the VGPR.)
+    fn spilled(&self, inst: &Inst) -> Option<Value> {
+        let p = self.x.p;
+        let constant = |op: Option<&Operand>| match *op? {
+            Operand::Const(c) => crate::resource::inline(c),
+            Operand::Literal(x) => Some(x),
+            _ => None,
+        };
+        let Fields::Valu(f) = &inst.fields else {
+            return None;
+        };
+        let lane = constant(f.src.get(1))?;
+        let Some(&Operand::Vector { reg, .. }) = f.src.first() else {
+            return None;
+        };
+        let mut v = inst.read(Reg::V(reg))?;
+        // (a chain of one VGPR's lane writes is at most a wave long)
+        for _ in 0..64 {
+            let b = *self.def_block.get(&v)?;
+            let w = p.blocks[b].insts.iter().find(|i| i.writes.iter().any(|x| x.1 == v))?;
+            let Fields::Valu(g) = &w.fields else {
+                return None;
+            };
+            if w.name() != "v_writelane_b32" || g.sdwa.is_some() || g.dpp.is_some() {
+                return None;
+            }
+            let Some(Operand::Vector { reg, .. }) = g.dst else {
+                return None;
+            };
+            if constant(g.src.get(1))? == lane {
+                return match *g.src.first()? {
+                    Operand::Scalar { code, .. } if code != NULL => w.read(Reg::S(code)),
+                    _ => None,
+                };
+            }
+            v = w.read(Reg::V(reg))?;
+        }
+        None
+    }
+
+    /// A `v_readlane` of a constant lane after a whole-wave section ([`super::wave::Section::reads`]):
+    /// the scalar is what the simulation found that lane to hold.
+    fn section_read(&mut self, b: usize, i: usize, shape: super::wave::Shape) {
+        let inst = &self.x.p.blocks[b].insts[i];
+        for &(_, w) in &inst.writes {
+            let val = match self.shape(shape, false) {
+                Ok(x) => Val::I32(x),
+                Err(why) => Val::Missing(why),
+            };
+            self.vals.insert(w, val);
+        }
+    }
+
     /// A value a whole-wave section leaves, as DXIL wave operations over the
     /// host's active lanes: the console's result with console lanes; on
     /// another wave size, what the HLSL wave operation the console compiler
@@ -3497,6 +3553,13 @@ impl<'a> Lower<'a> {
             let mut i = 0;
             self.mode16 = self.round16[b];
             while i < p.blocks[b].insts.len() {
+                let read = self.sections.get(&b).and_then(|s| s.values().find_map(|sec| sec.reads.get(&i))).copied();
+                if let Some(shape) = read {
+                    self.close_span();
+                    self.section_read(b, i, shape);
+                    i += 1;
+                    continue;
+                }
                 self.inst(b, i)?;
                 self.mode16 = round16_after(&p.blocks[b].insts[i], self.mode16);
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
@@ -4581,6 +4644,11 @@ impl<'a> Lower<'a> {
             Operand::Vector { reg, .. } => {
                 let v = inst.read(Reg::V(reg)).ok_or("an unread operand")?;
                 self.i32_of(v)
+            }
+            // `src_scc`: SCC as 0 or 1.
+            Operand::Const(253) => {
+                let bit = self.scc_in(inst)?;
+                Ok(self.s.m.cast(self.cur, Cast::ZExt, bit, self.s.t.i32))
             }
             Operand::Const(c) => crate::resource::inline(c)
                 .map(|x| self.s.m.i32(x))
@@ -7919,6 +7987,18 @@ impl<'a> Lower<'a> {
 
     fn scc_in(&mut self, inst: &Inst) -> Result<V, Why> {
         let v = inst.read(Reg::Scc).ok_or("an unread SCC")?;
+        // SCC of a mask operation read as data (`s_cselect_b32 s, -1, 0` after
+        // `s_and_b32 m, cmp, exec`: a spin-wait's "some lane is not done yet"):
+        // whether some lane of the console wave has its bit ([`Self::scc_some`]), the
+        // same value in every lane, so what is made of it is a plain scalar.
+        if self.mask_data == MaskData::Console
+            && self.x.st.scc_some.contains_key(&v)
+            && matches!(self.vals.get(&v), Some(Val::Missing(_)) | None)
+        {
+            let x = self.scc_some(v)?;
+            self.vals.insert(v, Val::Bit(x));
+            return Ok(x);
+        }
         match self.get(v)? {
             Val::Bit(x) => Ok(x),
             _ => Err("SCC without a value"),
@@ -10665,7 +10745,19 @@ impl<'a> Lower<'a> {
                 Ok(())
             }
             "v_readlane_b32" => {
-                let (a, lane) = (s(self, 0)?, s(self, 1)?);
+                // An SGPR spilled to a lane of a VGPR and read back (the compiler's spill of a
+                // descriptor's dwords and of loaded scalars to lanes of one VGPR): the scalar
+                // written there, where the VGPR as a whole has no value (a lane holds a dword
+                // no number stands for, a root descriptor's address, say).
+                let a = match s(self, 0) {
+                    Ok(a) => a,
+                    Err(why) => {
+                        let x = self.spilled(inst).ok_or(why)?;
+                        let x = self.i32_of(x)?;
+                        return int(self, x);
+                    }
+                };
+                let lane = s(self, 1)?;
                 // A computed lane in a pixel or vertex program is a host lane
                 // (from a mask or `v_mbcnt`); a constant one is the console's.
                 if self.mask_data == MaskData::Host && !matches!(lane, V::Const(_)) {
@@ -11526,7 +11618,7 @@ impl<'a> Lower<'a> {
         };
         let float = op.ends_with("_f16");
         let n = match op {
-            "fma_f16" | "mad_u16" | "mad_i16" => 3,
+            "fma_f16" | "mad_u16" | "mad_i16" | "fmac_f16" => 3,
             "add_f16" | "mul_f16" | "min_f16" | "max_f16" | "add_u16" | "sub_u16" | "add_i16"
             | "sub_i16" | "mul_lo_u16" | "lshlrev_b16" | "lshrrev_b16" | "ashrrev_i16"
             | "max_u16" | "min_u16" | "max_i16" | "min_i16" => 2,
@@ -11541,7 +11633,30 @@ impl<'a> Lower<'a> {
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
-                let h = self.packed_src(inst, k, high, float)?;
+                let h = if op == "fmac_f16" {
+                    // VOP2: no op_sel, each half of the result reads the same
+                    // half of each source; the accumulator is the destination.
+                    let x = if k == 2 {
+                        let Some(Operand::Vector { reg, .. }) = v.dst else {
+                            return Err("an accumulator");
+                        };
+                        let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+                        self.i32_of(acc)?
+                    } else {
+                        let o = *v.src.get(k).ok_or("a missing operand")?;
+                        self.f16_operand(inst, &o)?
+                    };
+                    let x = if high {
+                        let k16 = self.s.m.i32(16);
+                        self.s.m.bin(c, Bin::LShr, x, k16)
+                    } else {
+                        x
+                    };
+                    let m = self.s.m.i32(0xFFFF);
+                    self.s.m.bin(c, Bin::And, x, m)
+                } else {
+                    self.packed_src(inst, k, high, float)?
+                };
                 if float {
                     let mut f = self
                         .s
@@ -11773,6 +11888,39 @@ impl<'a> Lower<'a> {
                 let a = s(self, 0)?;
                 self.s
                     .op(c, "unary.i32", Attr::ReadNone, self.s.t.i32, 30, &[a])
+            }
+            "v_dot4c_i32_i8" | "v_dot4_i32_i8" | "v_dot4_u32_u8" => {
+                // acc + the sum of the four byte products; acc is src2, or
+                // for the VOP2 form the destination as it was. Modifiers are
+                // the defaults the decoder leaves (no clamp).
+                let Fields::Valu(v) = &inst.fields else {
+                    return Err("an accumulator");
+                };
+                if v.clamp {
+                    return Err("a clamped dot product");
+                }
+                let mut sum = if name == "v_dot4c_i32_i8" {
+                    let Some(Operand::Vector { reg, .. }) = v.dst else {
+                        return Err("an accumulator");
+                    };
+                    let acc = inst.read(Reg::V(reg)).ok_or("an accumulator")?;
+                    self.i32_of(acc)?
+                } else {
+                    s(self, 2)?
+                };
+                let (a, b) = (s(self, 0)?, s(self, 1)?);
+                let ext = if name == "v_dot4_u32_u8" { Bin::LShr } else { Bin::AShr };
+                let k24 = k(self, 24);
+                for i in 0..4 {
+                    let left = k(self, 24 - 8 * i);
+                    let x = self.s.m.bin(c, Bin::Shl, a, left);
+                    let x = self.s.m.bin(c, ext, x, k24);
+                    let y = self.s.m.bin(c, Bin::Shl, b, left);
+                    let y = self.s.m.bin(c, ext, y, k24);
+                    let p = self.s.m.bin(c, Bin::Mul, x, y);
+                    sum = self.s.m.bin(c, Bin::Add, sum, p);
+                }
+                sum
             }
             "v_bcnt_u32_b32" => {
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
@@ -12513,6 +12661,7 @@ impl<'a> Lower<'a> {
         }
         let name = inst.name();
         // A load or sample with no channel enabled returns the first.
+        let no_channel = *dmask == 0;
         let dmask = if *dmask == 0 { &1 } else { dmask };
         let site = (b, i);
         let guard = self.guard(b, i)?;
@@ -12588,7 +12737,9 @@ impl<'a> Lower<'a> {
             let Fields::Image { cache, .. } = &inst.fields else {
                 unreachable!()
             };
-            if *d16 || *a16 {
+            // a16 packs the coordinates two to a VGPR (`addr_val` unpacks them); the data
+            // stays 32 bits. Only d16 data would be a 16-bit atomic.
+            if *d16 {
                 return Err("a 16-bit image atomic");
             }
             // Compare-exchange consumes a replacement followed by a comparand.
@@ -12677,8 +12828,12 @@ impl<'a> Lower<'a> {
                 return Err("an image store to a mip level");
             }
             // shortcut: stores are taken to write all four channels of a
-            // float format (the console converts by the view's format).
-            if *dmask != 0xF {
+            // float format (the console converts by the view's format). With
+            // some channels the data VGPRs hold the enabled ones in order; DXIL
+            // writes all four, so the others are taken as 0 (1 for alpha), which
+            // a format without them drops: a one-channel counter cleared by a
+            // store of channel x alone, say.
+            if no_channel {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -12691,6 +12846,12 @@ impl<'a> Lower<'a> {
             };
             let mut vals = Vec::new();
             for k in 0..4u8 {
+                if *dmask & (1 << k) == 0 {
+                    vals.push(self.s.m.f32(if k == 3 { 1f32.to_bits() } else { 0 }));
+                    continue;
+                }
+                // the place among the enabled channels (`k` for all four)
+                let k = (*dmask & ((1 << k) - 1)).count_ones() as u8;
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
