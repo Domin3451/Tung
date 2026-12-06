@@ -11,6 +11,7 @@
 pub mod apu;
 pub mod audio;
 pub mod bink;
+pub mod crashdump;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
@@ -56,6 +57,7 @@ pub(crate) fn all() -> Vec<HleModule> {
         files::module(),
         lifecycle::module(),
         net::module(),
+        crashdump::module(),
         placement::module(),
         waits::module(),
         xmem::module(),
