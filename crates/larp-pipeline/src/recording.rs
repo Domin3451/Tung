@@ -569,12 +569,15 @@ pub fn apply_to_cache_dir(
     // 3. Append any new quad-mask pipeline keys.
     if !recording.quads.is_empty() {
         let quads_path = pipelines_dir.join(QUADS_FILE);
-        let existing_quads: HashSet<String> = std::fs::read_to_string(&quads_path)
-            .unwrap_or_default()
+        let text = match std::fs::read_to_string(&quads_path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", quads_path.display())),
+        };
+        let existing_quads: HashSet<&str> = text
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty())
-            .map(str::to_owned)
             .collect();
         let new_quads: Vec<&str> = recording
             .quads
@@ -588,6 +591,9 @@ pub fn apply_to_cache_dir(
                 .append(true)
                 .open(&quads_path)
                 .with_context(|| format!("opening {}", quads_path.display()))?;
+            if !text.is_empty() && !text.ends_with('\n') {
+                writeln!(file)?;
+            }
             for key in &new_quads {
                 writeln!(file, "{key}")?;
             }
@@ -917,5 +923,56 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(src_dir);
         let _ = std::fs::remove_dir_all(dst_dir);
+    }
+
+    #[test]
+    fn import_keeps_quad_keys_separate_and_repeatable() {
+        let key = "b".repeat(32);
+        let rec = Recording {
+            quads: vec![key.clone()],
+            ..Default::default()
+        };
+        let a = "a".repeat(32);
+        for tail in [
+            None,
+            Some(String::new()),
+            Some("123".into()),
+            Some(a.clone()),
+            Some(format!("{a}\n")),
+            Some(format!("{a}\r\n")),
+        ] {
+            let dir = temp_dir("quad-tail");
+            let path = dir.join(QUADS_FILE);
+            let old = tail.as_deref().unwrap_or_default();
+            if tail.is_some() {
+                std::fs::write(&path, old).unwrap();
+            }
+            let sep = if old.is_empty() || old.ends_with('\n') {
+                ""
+            } else {
+                "\n"
+            };
+            let expected = format!("{old}{sep}{key}\n");
+            for added in [1, 0] {
+                let report = apply_to_cache_dir(&dir, &rec, &HashMap::new()).unwrap();
+                assert_eq!(report.quads_added, added);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn import_preserves_an_unreadable_quad_catalog() {
+        let dir = temp_dir("quad-invalid");
+        let path = dir.join(QUADS_FILE);
+        std::fs::write(&path, [0xff]).unwrap();
+        let rec = Recording {
+            quads: vec!["b".repeat(32)],
+            ..Default::default()
+        };
+        assert!(apply_to_cache_dir(&dir, &rec, &HashMap::new()).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
