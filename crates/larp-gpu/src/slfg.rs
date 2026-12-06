@@ -710,6 +710,7 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
+        switch(functions, state, false, wanted, size);
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -717,38 +718,35 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
     let tagged = match &inputs {
         Some(f) => {
             let constants = f.constants();
-            // SAFETY: constants for this frame and viewport.
-            let code = unsafe { (sl.set_constants)(&constants, token, &viewport) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
-            }
             let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
             let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
             let tags = [
                 abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
                 abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
             ];
-            // SAFETY: tags of live textures of ours in their state of rest;
-            // the lists that wrote them were submitted before this present.
-            let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
-            if code != 0 {
-                once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
-            }
-            once!(
-                info,
-                render = ?f.render,
-                motion_vectors = ?f.vectors_size,
-                back_buffer = ?size,
-                camera = f.camera,
-                near = constants.camera_near,
-                far = constants.camera_far,
-                fov = constants.camera_fov,
-                depth_inverted = constants.depth_inverted,
-                jitter = ?constants.jitter_offset,
-                mvec_scale = ?constants.mvec_scale,
-                "Streamline: the first frame with depth and motion vectors tagged"
+            let tagged = tag_frame(
+                // SAFETY: constants for this frame and viewport.
+                || unsafe { (sl.set_constants)(&constants, token, &viewport) },
+                // SAFETY: the tags reference live inputs whose writes preceded this present.
+                || unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) },
             );
-            code == 0
+            if tagged {
+                once!(
+                    info,
+                    render = ?f.render,
+                    motion_vectors = ?f.vectors_size,
+                    back_buffer = ?size,
+                    camera = f.camera,
+                    near = constants.camera_near,
+                    far = constants.camera_far,
+                    fov = constants.camera_fov,
+                    depth_inverted = constants.depth_inverted,
+                    jitter = ?constants.jitter_offset,
+                    mvec_scale = ?constants.mvec_scale,
+                    "Streamline: the first frame with depth and motion vectors tagged"
+                );
+            }
+            tagged
         }
         None => {
             if state.on {
@@ -770,6 +768,19 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         }
     }
     switch(functions, state, tagged, wanted, size);
+}
+
+fn tag_frame(set_constants: impl FnOnce() -> i32, set_tags: impl FnOnce() -> i32) -> bool {
+    let code = set_constants();
+    if code != abi::RESULT_OK {
+        once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
+        return false;
+    }
+    let code = set_tags();
+    if code != abi::RESULT_OK {
+        once!(warn, "Streamline: slSetTagForFrame: {} ({code})", abi::result_name(code));
+    }
+    code == abi::RESULT_OK
 }
 
 fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
@@ -905,4 +916,16 @@ pub(crate) fn line(frames: f64) {
         SHOWN.swap(0, Relaxed),
         FG_STATUS.load(Relaxed),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generation_requires_constants_and_resource_tags_from_the_same_frame() {
+        assert!(!tag_frame(|| -1, || panic!("must not submit tags if constants were refused")));
+        assert!(!tag_frame(|| abi::RESULT_OK, || -1));
+        assert!(tag_frame(|| abi::RESULT_OK, || abi::RESULT_OK));
+    }
 }
