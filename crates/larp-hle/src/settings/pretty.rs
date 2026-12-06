@@ -192,7 +192,7 @@ pub(super) fn typing(s: &mut State, raw_vks: &[u8]) -> bool {
         .filter(|vk| !s.menu.pretty.keys_held.contains(vk))
         .collect();
     s.menu.pretty.keys_held = raw_vks.to_vec();
-    // F5 restarts the game (pressed twice: unsaved progress is lost).
+    // F5 restarts the game (pressed twice).
     if !new.is_empty() {
         if new.contains(&0x74) {
             if !s.menu.pretty.f5_armed {
