@@ -838,6 +838,9 @@ pub(super) fn in_path(path: &str) -> Option<Sony> {
 /// XInput does not identify the corresponding physical HID device. Prefer
 /// it in automatic mode. If both sources are requested, retain the slot of
 /// every connected HID pad unless that slot has been claimed by XInput.
+// Not wired in yet: `gameinput`'s `Host::pad` fills empty slots with HID
+// pads on its own. Kept, with its tests, for when it takes this over.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn slots(
     mode: Mode,
     mut xinput: [Option<PadState>; super::PADS],
@@ -1448,6 +1451,30 @@ mod host {
             SetupDiDestroyDeviceInfoList(set);
         }
         paths
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Pad, lock, rumble, stop_rumble};
+
+        /// Stopping for exit zeroes every pad's motors and says whether any
+        /// was running; a second stop finds none.
+        #[test]
+        fn stopping_rumble_zeroes_every_pad_once() {
+            let ids = [u64::MAX - 1, u64::MAX];
+            lock().extend(ids.map(|id| Pad {
+                id,
+                path: Vec::new(),
+                mac: None,
+                state: None,
+                rumble: (0, 0),
+            }));
+            rumble(ids[1], 0x4000, 0xffff);
+            assert!(stop_rumble());
+            assert!(lock().iter().all(|pad| pad.rumble == (0, 0)));
+            assert!(!stop_rumble(), "nothing left running");
+            lock().retain(|pad| !ids.contains(&pad.id));
+        }
     }
 }
 
