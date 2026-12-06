@@ -454,7 +454,7 @@
     "pretty.tab.results": "Search",
     "pretty.section.results": "Results",
     "pretty.search.placeholder": "Search settings…",
-    "pretty.restart.again": "Press F5 again to restart the game (unsaved progress is lost).",
+    "pretty.restart.again": "F5 again = restart (unsaved lost)",
     "pretty.search.none": "Nothing found",
     "pretty.search.type": "Type to search",
     "pretty.hint.end_search": "End search",

@@ -454,7 +454,7 @@
     "pretty.tab.results": "搜索",
     "pretty.section.results": "结果",
     "pretty.search.placeholder": "搜索设置…",
-    "pretty.restart.again": "再按一次 F5 重启游戏（未保存的进度会丢失）。",
+    "pretty.restart.again": "再按 F5 重启（未保存进度丢失）",
     "pretty.search.none": "未找到",
     "pretty.search.type": "输入以搜索",
     "pretty.hint.end_search": "结束搜索",

@@ -454,7 +454,7 @@
     "pretty.tab.results": "Suche",
     "pretty.section.results": "Ergebnisse",
     "pretty.search.placeholder": "Einstellungen suchen…",
-    "pretty.restart.again": "Erneut F5 drücken, um das Spiel neu zu starten (ungespeicherter Fortschritt geht verloren).",
+    "pretty.restart.again": "F5 erneut = Neustart (ohne Speichern)",
     "pretty.search.none": "Nichts gefunden",
     "pretty.search.type": "Tippen zum Suchen",
     "pretty.hint.end_search": "Suche beenden",

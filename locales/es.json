@@ -454,7 +454,7 @@
     "pretty.tab.results": "Buscar",
     "pretty.section.results": "Resultados",
     "pretty.search.placeholder": "Buscar ajustes…",
-    "pretty.restart.again": "Pulsa F5 otra vez para reiniciar el juego (se pierde el progreso no guardado).",
+    "pretty.restart.again": "F5 otra vez = reiniciar (sin guardar)",
     "pretty.search.none": "No se encontró nada",
     "pretty.search.type": "Escribe para buscar",
     "pretty.hint.end_search": "Terminar búsqueda",

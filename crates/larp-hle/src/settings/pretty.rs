@@ -1818,7 +1818,9 @@ fn paint(v: &View, w: u32, h: u32) -> Option<(u32, u32, Vec<[u8; 4]>)> {
             ("↑ ↓", t("pretty.hint.move").to_owned()),
         ]
     };
-    for (key, word) in &keys {
+    // A warning in the foot needs room: fewer keys then.
+    let shown_keys = if v.note.is_some() && !v.note_good { 2 } else { keys.len() };
+    for (key, word) in keys.iter().take(shown_keys) {
         right = hint(&mut c, right, foot_mid, key, word, k, ts) - x(18.0);
     }
     let note_font = font(14.5, 600);
