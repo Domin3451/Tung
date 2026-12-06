@@ -64,10 +64,10 @@ Enhanced `larp.exe` includes **native HID support** over **both USB and Bluetoot
 1. **Close DS4Windows and Steam completely** before launching! Both tools intercept or create virtual Xbox controllers that conflict with native HID polling.
 2. Connect your DualSense or DualShock 4 via USB or Bluetooth and launch `series-s.cmd` or `series-x.cmd`.
 3. **PlayStation Prompts** (`Cross`, `Circle`, `Square`, `Triangle`, `L1`–`R2`, `Touchpad`) activate **automatically** when `LARP_PROMPTS=auto` detects a PlayStation controller.
-4. **Adaptive Triggers** (`LARP_DS_TRIGGERS=1`) are enabled by default in `launch.ps1`.
+4. **Adaptive Triggers & Trigger Rumble** activate **automatically** whenever a DualSense / DualSense Edge is detected (set `$env:LARP_DS_TRIGGERS = '0'` or toggle in `F10` to disable).
 5. **Optional Customization** (in `Larp\bin\launch.ps1`):
    - `$env:LARP_DS_LIGHTBAR = 'FF0080'` (hex RGB color, or `'off'` to turn off the LED bar)
-   - `$env:LARP_DS_TRIGGER_RUMBLE = '1'` (mirrors game rumble motors onto adaptive triggers)
+   - `$env:LARP_DS_TRIGGER_RUMBLE = '1'` (mirrors main rumble motors onto adaptive triggers, or `'wall'` for rigid feedback)
    - `$env:LARP_PROMPTS = 'xbox'` (if you prefer Xbox ABXY icons on a PlayStation pad)
 
 ---

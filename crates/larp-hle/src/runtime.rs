@@ -19,6 +19,19 @@ pub fn main_image() -> Option<usize> {
     }
 }
 
+/// Returns `SizeOfImage` from the PE optional header at `base` (0 if unreadable).
+pub fn image_size(base: usize) -> usize {
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: `base` is a mapped PE32+ image from `set_main_image`.
+    unsafe {
+        let e_lfanew = std::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
+        // Optional header starts at e_lfanew + 24; SizeOfImage is at +56 (0x38).
+        std::ptr::read_unaligned((base + e_lfanew + 24 + 56) as *const u32) as usize
+    }
+}
+
 /// Original file of each title image we mapped, by base address.
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 
