@@ -137,10 +137,7 @@ impl Menu {
 
 /// The menu's own file as it stands: read once, then as changed.
 fn values(s: &State) -> std::collections::BTreeMap<String, String> {
-    s.menu
-        .values
-        .clone()
-        .unwrap_or_else(|| super::menu_values(&s.path))
+    s.menu.values.clone().unwrap_or_else(|| super::menu_values(&s.path))
 }
 
 /// A value of the menu's own file.
@@ -241,10 +238,7 @@ pub(super) const SEE_DEFAULT: u8 = 20;
 
 /// How much of the game shows through the new look, in percent.
 pub(super) fn see(s: &State) -> u8 {
-    value(s, "see")
-        .and_then(|v| v.parse().ok())
-        .filter(|v| SEES.contains(v))
-        .unwrap_or(SEE_DEFAULT)
+    value(s, "see").and_then(|v| v.parse().ok()).filter(|v| SEES.contains(v)).unwrap_or(SEE_DEFAULT)
 }
 
 /// The see-through set to `to` and kept in the menu's file.
@@ -256,10 +250,7 @@ pub(super) fn set_see(s: &mut State, to: u8) {
 pub(super) fn switch_console(s: &mut State) {
     let to = !series_s(s);
     set_value(s, "console", Some(if to { "series-s" } else { "series-x" }));
-    println!(
-        "settings       menu: console at the next start -> {}",
-        if to { "Series S" } else { "Series X" }
-    );
+    println!("settings       menu: console at the next start -> {}", if to { "Series S" } else { "Series X" });
 }
 
 /// The next style, kept in its file.
@@ -427,10 +418,7 @@ pub fn input_with_keys(held: u32, anything: bool, raw_vks: &[u8]) -> bool {
     let pressed = held & !s.menu.held;
     s.menu.held = held;
     if pressed & FIRST_PERSON != 0
-        && let Some(o) = s
-            .opts
-            .iter()
-            .position(|o| o.def.target == Target::FirstPerson)
+        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
     {
         // Its choices are off, on.
         change(s, o, Some(usize::from(!crate::firstperson::on())));
@@ -1057,8 +1045,7 @@ fn show_controls(s: &State) {
     }
 
     let effect_text = if s.menu.rebind.is_some() {
-        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding."
-            .to_owned()
+        "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
             "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
@@ -1163,11 +1150,7 @@ fn show_classic(s: &State) {
         if o == STYLE_ROW {
             let tone = if selected { Tone::Heading } else { Tone::Text };
             rows.push(row(
-                if selected {
-                    Band::Selected
-                } else {
-                    Band::Plain
-                },
+                if selected { Band::Selected } else { Band::Plain },
                 vec![
                     span(
                         LABEL_AT,
@@ -1208,10 +1191,7 @@ fn show_classic(s: &State) {
             }
         }
         // A value longer than its column: the when-column gives way to it.
-        if spans.iter().any(|sp| {
-            sp.column == VALUE_AT
-                && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT
-        }) {
+        if spans.iter().any(|sp| sp.column == VALUE_AT && larp_core::i18n::display_width(&sp.text) as u16 >= WHEN_AT - VALUE_AT) {
             spans.retain(|sp| sp.column != WHEN_AT);
         }
         rows.push(row(
@@ -1225,16 +1205,10 @@ fn show_classic(s: &State) {
     }
     rows.push(rule());
     let style_row = list.get(at) == Some(&STYLE_ROW);
-    let selected = list
-        .get(at)
-        .filter(|&&o| o != STYLE_ROW)
-        .map(|&o| &s.opts[o]);
+    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
     let mut about = match selected {
         Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        None if style_row => wrap(
-            larp_core::i18n::text("look.menu_style.about"),
-            (COLUMNS - 2) as usize,
-        ),
+        None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
         None => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());

@@ -1,5 +1,5 @@
 //! The performance panel's pretty style (F9; the default, `perf_style` in
-//! the F10 menu or `LARP_PERF_STYLE=classic` picks the classic text panel),
+//! the F2 menu or `LARP_PERF_STYLE=classic` picks the classic text panel),
 //! in the top right corner: the frame rate the game renders
 //! ("clean"), the rate shown with frame generation, the lows, a graph of the
 //! last frames, how busy the card and the processor are, the system's and
