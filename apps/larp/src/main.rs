@@ -137,6 +137,15 @@ enum Command {
     /// Show the paths the environment gives (`LARP_GAME_DIR`,
     /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
     Config,
+    /// Remove cached translated shaders and compiled pipeline blobs without
+    /// touching saves or settings (`data/`). With `--all`, also removes the
+    /// recorded pipeline catalog (`created-pipelines.bin`, `quad-pipelines.txt`,
+    /// and `imported-hints.txt`).
+    CleanCache {
+        /// Also delete `created-pipelines.bin`, `quad-pipelines.txt`, and `imported-hints.txt`.
+        #[arg(long)]
+        all: bool,
+    },
     /// Bundle the latest logs and settings into a `.zip` with the Windows
     /// username stripped out for safe bug reports.
     ZipLogs,
@@ -237,6 +246,7 @@ fn main() -> Result<()> {
             )
         }
         Command::Config => show_config(),
+        Command::CleanCache { all } => clean_cache(all),
         Command::ZipLogs => ziplogs::run(),
         #[cfg(windows)]
         Command::NvProfile { mb, remove, exes } => {
@@ -272,6 +282,29 @@ fn show_config() -> Result<()> {
         if let Err(e) = larp_core::ensure_outside_repo(p) {
             println!("POLICY VIOLATION: {e}");
         }
+    }
+    Ok(())
+}
+
+fn clean_cache(all: bool) -> Result<()> {
+    let cfg = larp_core::Config::load()?;
+    let removed = larp_hle::modules::d3d12x::cache_clean::clean_cache(
+        &cfg.cache_dir,
+        &cfg.data_dir,
+        all,
+    )
+    .map_err(anyhow::Error::msg)?;
+    for path in &removed {
+        println!("removed      {}", path.display());
+    }
+    if removed.is_empty() {
+        println!("cache already clean ({})", cfg.cache_dir.display());
+    } else {
+        println!(
+            "done         removed {} cache item(s); saves/settings in {} untouched",
+            removed.len(),
+            cfg.data_dir.display()
+        );
     }
     Ok(())
 }
