@@ -279,3 +279,32 @@ fn wine_preserves_existing_blob_paths_and_reads() {
         driver.assert_calls(&[Call::Accepted(BLOB_A)]);
     }
 }
+
+#[test]
+fn truncated_or_empty_blob_is_not_indexed_and_gets_replaced_by_writer() {
+    for invalid in [&[][..], &vec![0u8; HEADER][..]] {
+        let scratch = Scratch::new();
+        let driver = Driver::default();
+        let probe = disk(&scratch.0, A);
+        let path = entry(&probe);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, invalid).unwrap();
+        drop(probe);
+
+        let store = disk(&scratch.0, A);
+        assert!(
+            !store.on_disk(PSO),
+            "scan_on_disk must ignore empty or header-only blob files (len={})",
+            invalid.len()
+        );
+        assert!(!driver.request(&store, BLOB_A, true));
+        driver.assert_calls(&[Call::Compiled]);
+        await_persistence(&store, BLOB_A);
+        assert!(store.on_disk(PSO));
+
+        let reopened = disk(&scratch.0, A);
+        assert!(reopened.on_disk(PSO));
+        assert!(!driver.request(&reopened, BLOB_A, false));
+        driver.assert_calls(&[Call::Accepted(BLOB_A)]);
+    }
+}

@@ -775,7 +775,7 @@ fn send(shard: usize, job: Job) -> bool {
 fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
-    if !replace && path.is_file() {
+    if !replace && std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
         return true;
     }
     let began = Instant::now();
