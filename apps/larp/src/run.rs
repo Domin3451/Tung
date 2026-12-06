@@ -264,6 +264,9 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    if larp_hle::modules::gameinput::stop_playstation_rumble() {
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
     println!("title exited with {code}");
     Ok(())
 }
@@ -623,7 +626,11 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
             "keys" => Some("keys"),
             _ => None,
         }),
-        ("ds_triggers", "LARP_DS_TRIGGERS", |v| (v == "1").then_some("1")),
+        ("ds_triggers", "LARP_DS_TRIGGERS", |v| match v {
+            "0" => Some("0"),
+            "1" => Some("1"),
+            _ => None,
+        }),
         ("mfg_unlocker", "LARP_MFG_UNLOCKER", |v| (v == "1").then_some("1")),
         ("perf_overlay", "LARP_PERF_OVERLAY", |v| (v == "1").then_some("1")),
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),

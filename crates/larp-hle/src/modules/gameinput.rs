@@ -25,8 +25,11 @@ use super::xgameruntime::{HRESULT, S_OK};
 use crate::{HleExport, HleModule};
 
 pub mod mouse;
+#[cfg(windows)]
+mod haptics;
 mod taps;
 mod playstation;
+mod ps5_trigger;
 mod script;
 mod sdl;
 mod stats;
@@ -54,9 +57,26 @@ pub fn xinput_pad_present() -> bool {
     false
 }
 
-/// Installs the DualSense adaptive-trigger hook when `LARP_DS_TRIGGERS=1` is set.
+/// Installs the DualSense adaptive-trigger hook, PS5 R2 vehicle notch, PS5
+/// rumble curve, and `PadHaptics` USB audio haptics (auto-enabled when a
+/// DualSense is detected).
 pub fn install_dualsense_triggers() {
     playstation::install_hook();
+    #[cfg(windows)]
+    haptics::install();
+}
+
+/// Stops any active PlayStation HID rumble and releases adaptive triggers on
+/// exit, returning `true` if a pad had active motors/triggers to flush.
+pub fn stop_playstation_rumble() -> bool {
+    #[cfg(windows)]
+    {
+        playstation::stop_rumble()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// The documented errors.
@@ -493,7 +513,11 @@ impl Device {
             supported_input: kind(index),
             // Low and high frequency.
             rumble_motors: if index < PADS {
-                if playstation::enabled() { 0xF } else { 0x3 }
+                if playstation::enabled() || playstation::trigger_rumble_enabled() {
+                    0xF
+                } else {
+                    0x3
+                }
             } else {
                 0
             },
@@ -1320,8 +1344,8 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
         // SAFETY: checked non-null; four motor levels.
         unsafe { *params }
     };
-    if playstation::enabled() {
-        playstation::set_levels(left_trigger, right_trigger);
+    if playstation::enabled() || playstation::trigger_rumble_enabled() {
+        playstation::set_levels(left_trigger, right_trigger, low, high);
     }
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     // The call returns at once, as the API's does: the levels are left for
@@ -1573,7 +1597,8 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         packets: Packets,
-        ps_cache: Vec<(u64, PadState)>,
+        ps_assigned: [Option<u64>; PADS],
+        resolved: [Option<PadState>; PADS],
     }
 
     impl Source for Host {
@@ -1592,41 +1617,46 @@ mod host {
                 });
             });
             if slot == 0 {
-                self.ps_cache = if super::playstation::mode() == super::playstation::Mode::Off {
-                    Vec::new()
-                } else {
-                    super::playstation::pads()
-                };
-            }
-            if CONNECTED[slot].load(Ordering::Relaxed) {
-                let mut state = XINPUT_STATE::default();
-                let asked = Instant::now();
-                // SAFETY: room for the state.
-                let failed = unsafe { XInputGetState(slot as u32, &mut state) } != 0;
-                stats::get_state(asked.elapsed(), !failed);
-                if !failed {
-                    ps_slot(slot, u64::MAX);
-                    let down = u32::from(state.Gamepad.wButtons)
-                        | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
-                        | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
-                    let pad = convert(&state.Gamepad);
-                    self.packets.read(slot, state.dwPacketNumber, down, &pad);
-                    return Some(pad);
+                let mut xinput = [None; PADS];
+                for s in 0..PADS {
+                    if !CONNECTED[s].load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let mut state = XINPUT_STATE::default();
+                    let asked = Instant::now();
+                    // SAFETY: room for the state.
+                    let failed = unsafe { XInputGetState(s as u32, &mut state) } != 0;
+                    stats::get_state(asked.elapsed(), !failed);
+                    if !failed {
+                        let down = u32::from(state.Gamepad.wButtons)
+                            | (u32::from(state.Gamepad.bLeftTrigger >= TRIGGER_DOWN) << 16)
+                            | (u32::from(state.Gamepad.bRightTrigger >= TRIGGER_DOWN) << 17);
+                        let pad = convert(&state.Gamepad);
+                        self.packets.read(s, state.dwPacketNumber, down, &pad);
+                        xinput[s] = Some(pad);
+                    } else {
+                        CONNECTED[s].store(false, Ordering::Relaxed);
+                        self.packets.gone(s);
+                    }
                 }
-                CONNECTED[slot].store(false, Ordering::Relaxed);
-                self.packets.gone(slot);
+                self.resolved = super::playstation::slots(
+                    super::playstation::mode(),
+                    xinput,
+                    &mut self.ps_assigned,
+                    super::playstation::pads,
+                );
+                for s in 0..PADS {
+                    if let Some(ps_id) = self.ps_assigned[s] {
+                        ps_slot(s, ps_id);
+                        if let Some(ps_pad) = self.resolved[s] {
+                            ACTIVITY.observe(s, &ps_pad, now());
+                        }
+                    } else {
+                        ps_slot(s, u64::MAX);
+                    }
+                }
             }
-            // Fall back to native PlayStation HID pads (DualSense / DualShock 4) in empty slots.
-            let empty_before = (0..slot)
-                .filter(|&i| !CONNECTED[i].load(Ordering::Relaxed))
-                .count();
-            if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
-                ps_slot(slot, ps_id);
-                ACTIVITY.observe(slot, &ps_pad, now());
-                return Some(ps_pad);
-            }
-            ps_slot(slot, u64::MAX);
-            None
+            self.resolved[slot]
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
