@@ -31,8 +31,10 @@ Larp\
     ├── larp.exe          <-- replace this with the Enhanced release binary
     ├── launch.ps1
     ├── SDL3.dll
-    ├── dlss\
+    ├── dlss\               (DLSS; can also hold the Streamline DLLs)
+    ├── streamline\         (optional — Streamline DLLs for LARP_FG_BACKEND=streamline)
     ├── fsr\
+    ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Larp\mfg\)
     └── shader-replace\
 ```
 
@@ -144,3 +146,35 @@ Larp does not require an external launcher, but if you want to build and launch 
    }
    ```
 4. Note that when launching outside `Larp\bin\`, you must also point `LARP_SHADER_REPLACE`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH` to the folders from the Larp runtime package.
+
+---
+
+## 6. MFG Unlocker and Streamline DLSS Frame Generation
+
+Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards). The unlocker hooks NVIDIA Streamline, not larp's default NGX path, so **both** switches have to be set. Neither is on by default. (v1.1.1+; the Streamline backend was merged in #133.)
+
+Set them in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`):
+
+```powershell
+$env:LARP_FG_BACKEND = 'streamline'
+$env:LARP_MFG_UNLOCKER = '1'
+```
+
+1. **Unlocker `winmm.dll`.** With `LARP_MFG_UNLOCKER=1`, larp loads the first of these files that exists, before the D3D12 device or Streamline starts:
+   - `<exe dir>\mfg\winmm.dll` (for example `Larp\bin\mfg\winmm.dll`)
+   - `<exe dir>\..\mfg\winmm.dll` (for example `Larp\mfg\winmm.dll`)
+   - `%LOCALAPPDATA%\larp\mfg\winmm.dll`
+   - `%LOCALAPPDATA%\darner\mfg\winmm.dll`
+
+   Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that `winmm.dll` (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). This is not the same as a `winmm.dll` sitting next to `larp.exe`, which is a different delay-loaded proxy.
+
+2. **Streamline DLLs (NVIDIA-signed).** With `LARP_FG_BACKEND=streamline`, put all of these in one folder:
+   `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.
+
+   The folder is `LARP_STREAMLINE_DIR` if that is set; otherwise the first of `<exe dir>\streamline`, `<exe dir>\dlss`, and `LARP_DLSS_PATH` that holds `sl.interposer.dll`. larp checks the Authenticode signature of `sl.interposer.dll` before loading it (`LARP_STREAMLINE_VERIFY=0` skips the check). Anything missing: a warning, and larp's plain present stays (the unlocker then typically stays on "Waiting for an active DLSS-G wrapper").
+
+3. **In game.** In the `F10` menu, set the frame generator to DLSS and turn frame generation on. Then choose the multiplier (3x / 4x) in the **MFG Unlocker menu** (Backspace by default), not only in `F10`.
+
+On some setups the unlocker stays at 2x even when a higher multiplier is asked for — for example an RTX 30-series card when the title is not on NVIDIA's list. That cap comes from the unlocker / DLSS-G, not from a larp switch.
+
+`LARP_FG_BACKEND` also accepts `sl` as a synonym of `streamline`. Unset, or any other value, keeps the default NGX backend (`ngx`), which the unlocker does not hook.
