@@ -6,6 +6,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{c_char, c_void};
+use std::sync::OnceLock;
 
 use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
@@ -141,18 +142,46 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+fn durable_owned(store_id: &str, env: Option<&str>) -> bool {
+    let Some(raw) = env else {
+        return false;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("off")
+        || trimmed.eq_ignore_ascii_case("none")
+    {
+        return false;
+    }
+    trimmed
+        .split(|c: char| c == ',' || c == ';' || c.is_ascii_whitespace())
+        .filter(|tok| !tok.is_empty())
+        .any(|tok| {
+            tok == "*"
+                || tok.eq_ignore_ascii_case("all")
+                || (!store_id.is_empty() && tok.eq_ignore_ascii_case(store_id))
+        })
+}
+
+/// Durable add-ons default to not owned unless `LARP_LICENSES` grants them
+/// (`all` / `*` or matching store IDs).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    static LICENSES: OnceLock<Option<String>> = OnceLock::new();
+    let env = LICENSES.get_or_init(|| std::env::var("LARP_LICENSES").ok());
+    let id = text(store_id).unwrap_or_default();
+    let owned = durable_owned(&id, env.as_deref());
+    if owned {
+        tracing::debug!(store_id = %id, "store: durable owned (LARP_LICENSES)");
+    } else {
+        tracing::debug!(store_id = %id, "store: durable not owned");
+    }
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +439,29 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::durable_owned;
+
+    #[test]
+    fn larps_licenses_env_controls_durable_ownership() {
+        assert!(!durable_owned("9NBLGGH51234", None));
+        assert!(!durable_owned("9NBLGGH51234", Some("")));
+        assert!(!durable_owned("9NBLGGH51234", Some("   ")));
+        assert!(!durable_owned("9NBLGGH51234", Some("0")));
+        assert!(!durable_owned("9NBLGGH51234", Some("off")));
+        assert!(!durable_owned("9NBLGGH51234", Some("NONE")));
+
+        assert!(durable_owned("9NBLGGH51234", Some("all")));
+        assert!(durable_owned("9NBLGGH51234", Some(" ALL ")));
+        assert!(durable_owned("9NBLGGH51234", Some("*")));
+
+        assert!(durable_owned(
+            "9N8B7C6D5E4F",
+            Some("9P1111111111, 9n8b7c6d5e4f; 9Q2222222222")
+        ));
+        assert!(!durable_owned("9N9999999999", Some("9P1111111111, 9n8b7c6d5e4f")));
+        assert!(!durable_owned("", Some("9P1111111111")));
+    }
+}

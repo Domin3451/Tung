@@ -345,12 +345,8 @@ pub fn query_heap_mb(exe: &str) -> Option<Option<u32>> {
     Some(bytes.map(|b| b >> 20))
 }
 
-pub fn install(mb: u32, exes: &[String]) -> Result<()> {
-    if !SIZES_MB.contains(&mb) {
-        bail!("--mb {mb}: use 1024 or 2048");
-    }
+fn configure_heap(drs: &Drs, mb: u32, exes: &[String], verbose: bool) -> Result<()> {
     let bytes = bytes_of(mb);
-    let drs = Drs::open()?;
     let ours = match drs.find_profile(PROFILE)? {
         Some(handle) => handle,
         None => drs.create_profile(PROFILE)?,
@@ -358,20 +354,76 @@ pub fn install(mb: u32, exes: &[String]) -> Result<()> {
     drs.set_heap(ours, bytes)?;
     for exe in exes {
         match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => println!("{exe}: already in \"{PROFILE}\""),
+            Some((_, name)) if name == PROFILE => {
+                if verbose {
+                    println!("{exe}: already in \"{PROFILE}\"");
+                }
+            }
             Some((handle, name)) => {
                 drs.set_heap(handle, bytes)?;
-                println!(
-                    "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
-                );
+                if verbose {
+                    println!(
+                        "{exe}: is in the profile \"{name}\"; the shader heap is set there (remove will not undo that one)"
+                    );
+                }
             }
             None => {
                 drs.add_app(ours, exe)?;
-                println!("{exe}: added to \"{PROFILE}\"");
+                if verbose {
+                    println!("{exe}: added to \"{PROFILE}\"");
+                }
             }
         }
     }
     drs.save()?;
+    Ok(())
+}
+
+fn disable_auto_nvprofile() -> bool {
+    std::env::var("LARP_NO_AUTO_NVPROFILE").is_ok_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("on")
+            || trimmed.eq_ignore_ascii_case("yes")
+    })
+}
+
+/// Best-effort startup configuration ensuring NVIDIA's per-app shader heap is
+/// at least 1024 MiB on native Windows unless opted out via `LARP_NO_AUTO_NVPROFILE=1`.
+pub fn ensure_default_heap_silent() {
+    if disable_auto_nvprofile() {
+        return;
+    }
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
+    let exes = exe_names(own.as_deref(), &[]);
+    if exes.is_empty() {
+        return;
+    }
+    let Ok(drs) = Drs::open() else {
+        return;
+    };
+    let min_bytes = bytes_of(1024);
+    let already_ok = exes.iter().all(|exe| {
+        matches!(drs.profile_of(exe), Ok(Some((handle, _))) if matches!(drs.heap(handle), Ok(Some(b)) if b >= min_bytes))
+    });
+    if already_ok {
+        return;
+    }
+    match configure_heap(&drs, 1024, &exes, false) {
+        Ok(()) => tracing::info!(mb = 1024, "nvidia profile: set shader heap size automatically"),
+        Err(e) => tracing::debug!(error = %e, "nvidia profile: skipped automatic shader heap update"),
+    }
+}
+
+pub fn install(mb: u32, exes: &[String]) -> Result<()> {
+    if !SIZES_MB.contains(&mb) {
+        bail!("--mb {mb}: use 1024 or 2048");
+    }
+    let drs = Drs::open()?;
+    configure_heap(&drs, mb, exes, true)?;
     println!(
         "shader heap set to {mb} MiB. Start the game again for it to apply; `larp nv-profile --remove` takes it away."
     );

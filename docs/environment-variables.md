@@ -82,6 +82,8 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_STACKS_AT_KILL` | `0`, `1` | `0` | `1` prints every thread's stack when the title's 30 s watchdog kills the run (write to address 0, `+0x23cf683`), to name what the frame loop was stuck in. |
 | `LARP_TITLE_WATCHDOG` | `0` | unset (left alone) | `0` tells the title's 30 s watchdog to quit (1.0.2.1 only), so a long stall is not ended as a crash at `+0x23cf683`. A real hang then stays a hang. |
 | `LARP_NO_ADVISOR` | `0`, `1` | `0` | Silences startup NVIDIA shader heap and XMP/EXPO RAM speed warnings. |
+| `LARP_NO_AUTO_NVPROFILE` | `0`, `1` | `0` | Set `1` to skip the silent best-effort Windows startup NVIDIA driver profile update that sets the per-app shader heap (`0x001ABC0F`) to at least 1024 MiB. |
+| `LARP_LICENSES` | `all`, `*`, or comma-separated store IDs | unset (none owned) | Grants XStore durable add-on licenses offline (e.g., `all` for the Ultimate Edition Upgrade and Vice City Pack, or specific store IDs). |
 | `LARP_D3D12_DEBUG` | `0`, `1` | `0` | Enables the Windows D3D12 debug layer (requires Graphics Tools optional feature). |
 | `LARP_D3D12_DRED` | set / unset | unset | Device-removed data: on a device removal the log names the command each list stopped at and the faulting GPU address. Small CPU cost. |
 | `LARP_BYTE_VIEWS` | `0` | unset (on where supported) | `0` makes every buffer view by element instead of `ID3D12Device15::TryCreateShaderResourceView` byte-offset views. For bisecting `0x887A0005`. |
@@ -91,3 +93,15 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_OPT_VIEW_MIRROR` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `null_for` D3D12 calls via per-slot `null_kind`, shadows `strides` to avoid no-op WC GPU memory flushes, and uses a lock-free `is_buffer` bitset in `HostHeap::note_buffer` (on top of 64-stripe `HostHeap::made`). |
 | `LARP_OPT_LIST_REUSE` | `0`/`off` to disable (takes effect on restart) | on | Skips redundant `HostList::clear()` in `HostList::reset()` on already-released lists, guards empty `own_back()`, and batches `SPARE_STATES`/`IDLE` locks in `list::recycle()`. |
 | `LARP_OPT_RELEASE_HELD` | `0`/`off` to disable (takes effect on restart) | on | Skips contending on `RELEASING` during speculative `queue::release_held` calls (`try_lock` + `RECHECK` handoff), and drops completed release-only COM uploads/shadows on a bounded low-priority `larp-reaper` thread. |
+
+### Memory, Threading, Shaders & Caching
+| Option / Variable | Values | Default | Description |
+|---|---|---|---|
+| `--card-budget <MB>` *(CLI flag on `larp.exe run`)* | `<MB>` | system VRAM budget | Caps the VRAM budget (in MiB) the layer targets, using the lower of this value and the system's reported budget (also configurable as `card_budget` in the `F10` menu). |
+| `LARP_ALIAS_SHARE` | `0`, `1` | auto (`1` if budget < 10 GiB) | Forces alias pool host copies to share memory (`1`) or stay separate per resource (`0`), overriding the automatic 10 GiB budget threshold. |
+| `LARP_CORES` | `fast`, `title`, `free` | `fast` | Thread CPU affinity policy: `fast` binds title/frame threads to the fastest core class / largest L3 cache while leaving background workers unbound; `title` maps the 14 console processors onto host cores; `free` leaves all threads unbound. |
+| `LARP_DSTORAGE_CACHE_GB` | `<GB>` | `256` | Size limit in GiB for the persistent DirectStorage decoded-result cache (`dstorage\data.bin` in the cache directory). |
+| `LARP_RT_WHOLE` | set / unset | unset | Allocates ray-tracing acceleration structure memory and the positions pool as whole buffers instead of reserved (tiled) buffers even when tiled resources are supported (useful for frame captures/replays). |
+| `LARP_SHADER_OPT` | `0` or decimal/`0x` hex bitmask | `0x7f` (all passes) | Bitmask of DXIL clean-up passes run during shader translation (`1` dead code, `2` constants/identities, `4` value reuse, `8` branch facts, `16` local loads, `32` wave-half first-lane, `64` cross-block read-only loads); part of the shader cache key. |
+| `LARP_SKIP_PIPELINES` | `<hash1>,<hash2>` | unset | Comma-separated 16-hex-char shader hashes whose pipelines are not queued and whose draws/dispatches are skipped. |
+| `LARP_DXC_JOBS` | `<1..16>` | `min(cores, 4)` | Build-time worker cap for parallel `dxc` replacement shader compilation in `apps/larp/build.rs`; large shaders (`>150 KiB`, e.g. `191ecaed66eea3b1`) remain serialized to bound peak compiler memory. |
