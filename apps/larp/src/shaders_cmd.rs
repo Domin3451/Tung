@@ -217,11 +217,14 @@ fn precompile(
     jobs: Option<usize>,
     shaders_only: bool,
 ) -> Result<()> {
+    let cfg = larp_core::Config::load()?;
     if let Some(recording_file) = file {
         import_recording(recording_file, game, jobs)?;
+    } else if let Err(e) = auto_import_bundled_hints(&cfg, game.first().map(PathBuf::as_path)) {
+        tracing::warn!(error = %e, "bundled shader hints auto-import failed");
+        eprintln!("hints          auto-import skipped: {e}");
     }
 
-    let cfg = larp_core::Config::load()?;
     larp_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
     larp_hle::modules::d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
 
@@ -340,4 +343,207 @@ fn scan_game_shaders(
     });
 
     found.into_inner().unwrap_or_else(|e| e.into_inner())
+}
+
+const IMPORTED_HINTS_FILE: &str = "imported-hints.txt";
+
+/// Discovers any bundled `.hints` shader recordings shipped alongside `larp.exe`
+/// (or named by `LARP_SHADERS_HINTS`) and automatically imports any that have
+/// not yet been applied to `<cache_dir>/pipelines/`.
+///
+/// Called automatically at startup by `larp run --execute` (before shader/pipeline
+/// warmup begins) and by `larp shaders precompile` when no explicit file is given.
+/// Already-imported `.hints` files are skipped in <1 ms by checking their 48-byte
+/// `LRPSHD01` header checksum against `<cache_dir>/pipelines/imported-hints.txt`.
+pub fn auto_import_bundled_hints(
+    cfg: &larp_core::Config,
+    fallback_game_dir: Option<&Path>,
+) -> Result<bool> {
+    let candidates = discover_bundled_hints();
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+
+    let pipelines_dir = cfg.cache_subdir("pipelines")?;
+    let stamp_path = pipelines_dir.join(IMPORTED_HINTS_FILE);
+    let already_imported: HashSet<String> = std::fs::read_to_string(&stamp_path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let mut pending: Vec<(PathBuf, String)> = Vec::new();
+    let mut seen_checksums: HashSet<String> = already_imported.clone();
+    for path in candidates {
+        match Recording::read_header_checksum(&path) {
+            Ok(checksum) => {
+                let hex = format_checksum(&checksum);
+                if seen_checksums.insert(hex.clone()) {
+                    pending.push((path, hex));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ignoring invalid bundled hints file");
+            }
+        }
+    }
+
+    if pending.is_empty() {
+        return Ok(false);
+    }
+
+    let mut merged = Recording::default();
+    let mut applied_stamps: Vec<String> = Vec::new();
+    for (path, hex) in &pending {
+        match Recording::read_from(path) {
+            Ok(rec) => {
+                merged.merge(rec);
+                applied_stamps.push(hex.clone());
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "failed to decode bundled hints file");
+            }
+        }
+    }
+
+    if merged.pipelines.is_empty() || applied_stamps.is_empty() {
+        return Ok(false);
+    }
+
+    let referenced = merged.referenced_shaders();
+    let (existing_shaders, _) = recording::existing_shader_hashes(&pipelines_dir)?;
+    let needed: HashSet<u64> = referenced
+        .iter()
+        .copied()
+        .filter(|h| !existing_shaders.contains(h))
+        .collect();
+
+    let containers = if needed.is_empty() {
+        HashMap::new()
+    } else {
+        let Some(game_dir) = cfg
+            .game_dir
+            .clone()
+            .or_else(|| fallback_game_dir.map(Path::to_path_buf))
+        else {
+            tracing::warn!(
+                "bundled hints found but neither LARP_GAME_DIR nor executable directory is available"
+            );
+            return Ok(false);
+        };
+        println!(
+            "hints          importing {} bundled recording(s) ({} pipelines, scanning {} for {} shader(s))...",
+            applied_stamps.len(),
+            merged.pipelines.len(),
+            game_dir.display(),
+            needed.len()
+        );
+        let began = Instant::now();
+        let found = scan_game_shaders(&[game_dir], &needed, None);
+        println!(
+            "hints          matched {} / {} shader(s) in {:.1} s",
+            found.len(),
+            needed.len(),
+            began.elapsed().as_secs_f64()
+        );
+        found
+    };
+
+    let report = recording::apply_to_cache_dir(&pipelines_dir, &merged, &containers)?;
+    println!(
+        "hints          imported {} pipeline(s) ({} already resolved, {} missing shaders, {} quad variants added)",
+        report.pipelines_added,
+        report.pipelines_resolved,
+        report.pipelines_missing_shader,
+        report.quads_added
+    );
+
+    let mut stamp_file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&stamp_path)
+        .with_context(|| format!("opening {}", stamp_path.display()))?;
+    for hex in &applied_stamps {
+        writeln!(stamp_file, "{hex}")?;
+    }
+    stamp_file.sync_data()?;
+
+    Ok(true)
+}
+
+fn discover_bundled_hints() -> Vec<PathBuf> {
+    if let Ok(raw) = std::env::var("LARP_SHADERS_HINTS") {
+        let val = raw.trim();
+        if val.is_empty() {
+            // fall through to default discovery
+        } else if matches!(
+            val.to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ) {
+            return Vec::new();
+        } else {
+            let p = PathBuf::from(val);
+            if p.is_file() {
+                return vec![p];
+            }
+            if p.is_dir() {
+                return collect_hints_in_dir(&p);
+            }
+            tracing::warn!(path = %p.display(), "LARP_SHADERS_HINTS path does not exist");
+            return Vec::new();
+        }
+    }
+
+    let mut dirs = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(bin_dir) = exe.parent()
+    {
+        if let Some(root) = bin_dir.parent() {
+            dirs.push(root.join("hints"));
+            dirs.push(root.to_path_buf());
+        }
+        dirs.push(bin_dir.join("hints"));
+        dirs.push(bin_dir.to_path_buf());
+    }
+
+    let mut out = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    for dir in dirs {
+        for path in collect_hints_in_dir(&dir) {
+            let key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(key) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+fn collect_hints_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("hints"))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn format_checksum(bytes: &[u8; 32]) -> String {
+    let mut hex = String::with_capacity(64);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }

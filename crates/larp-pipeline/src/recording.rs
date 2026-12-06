@@ -384,6 +384,22 @@ impl Recording {
         })
     }
 
+    /// Reads only the 48-byte `LRPSHD01` header from `path` and returns its
+    /// 32-byte BLAKE3 payload checksum (fast check without decompressing).
+    pub fn read_header_checksum(path: &Path) -> Result<[u8; 32]> {
+        let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+        let mut header = [0u8; RECORDING_HEADER];
+        file.read_exact(&mut header)
+            .with_context(|| format!("reading header of {}", path.display()))?;
+        ensure!(
+            &header[..8] == RECORDING_MAGIC,
+            "not a larp shader recording (missing LRPSHD01 header)"
+        );
+        let mut checksum = [0u8; 32];
+        checksum.copy_from_slice(&header[8..40]);
+        Ok(checksum)
+    }
+
     /// Reads and validates a `LRPSHD01` recording file from `path`.
     pub fn read_from(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
