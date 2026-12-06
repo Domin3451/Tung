@@ -17,6 +17,7 @@
 
 mod submitzones;
 pub mod framewaits;
+mod adapter;
 #[cfg(feature = "aftermath")]
 mod aftermath;
 mod allocators;
@@ -78,7 +79,6 @@ mod formatviews;
 mod halves;
 pub mod hdr;
 pub(crate) mod hudless;
-mod adapter;
 mod host;
 pub mod nvapi;
 mod indirect;

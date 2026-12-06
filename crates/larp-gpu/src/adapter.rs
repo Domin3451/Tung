@@ -13,7 +13,11 @@
 //!   `larp.exe` is followed: DXGI's first card is then the one Windows
 //!   chose, as before.
 //! - With one hardware card, nothing changes: DXGI's first card.
-//! - With several, the first of DXGI's high-performance order.
+//! - With several, the first of DXGI's high-performance order, when DXGI's
+//!   first card looks integrated (less than half its dedicated memory); two
+//!   dedicated cards keep DXGI's first.
+//! - A picked card that cannot make the device the layer needs is left for
+//!   DXGI's first card, as before ([`make_with_fallback`]).
 //!
 //! Under Wine, nothing changes: the translation layer below picks the card.
 
@@ -56,6 +60,9 @@ pub(crate) enum Why {
     HighPerformance,
     /// DXGI gave no high-performance order (no `IDXGIFactory6`).
     NoOrder,
+    /// DXGI's first card does not look integrated: it has at least half the
+    /// dedicated memory of the high-performance one (two dedicated cards).
+    FirstLooksDedicated,
 }
 
 /// The card `asked` names (`LARP_ADAPTER`): its place in `listed`, or the
@@ -95,17 +102,58 @@ pub(crate) fn automatic(
     match first {
         // DXGI's first card is what no adapter gives too.
         Some(0) => (Pick::Default, Why::HighPerformance),
+        // Only away from a card that looks integrated: with two dedicated
+        // cards, the first may be the one the screens are on, and Windows
+        // does not document its high-performance order between them.
+        Some(at) if !looks_integrated_beside(&listed[0], &listed[at]) => {
+            (Pick::Default, Why::FirstLooksDedicated)
+        }
         Some(at) => (Pick::Listed(at), Why::HighPerformance),
         None => (Pick::Default, Why::NoOrder),
     }
 }
 
+/// Whether `first` looks integrated beside `faster`: less than half its
+/// dedicated memory (an integrated GPU has none of its own, or a carve-out of
+/// main memory far below a dedicated card's), or a software adapter.
+fn looks_integrated_beside(first: &Listed, faster: &Listed) -> bool {
+    first.software || first.dedicated.saturating_mul(2) < faster.dedicated
+}
+
+/// Makes the device with `make` on the picked card (`Some`), and when that
+/// fails, on DXGI's first card (`None`), as before the pick: a picked card
+/// that cannot run the layer (an older dedicated card without enhanced
+/// barriers, a card its driver stopped) must not keep larp from starting
+/// where it started before. True with the result: it fell back.
+pub(crate) fn make_with_fallback<A, T, E: std::fmt::Display>(
+    picked: Option<A>,
+    mut make: impl FnMut(Option<&A>) -> Result<T, E>,
+) -> Result<(T, bool), E> {
+    let Some(picked) = picked else {
+        return make(None).map(|made| (made, false));
+    };
+    match make(Some(&picked)) {
+        Ok(made) => Ok((made, false)),
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "host adapter: the picked card cannot run the layer; DXGI's first card is used"
+            );
+            make(None).map(|made| (made, true))
+        }
+    }
+}
+
 /// Whether a `UserGpuPreferences` value (`GpuPreference=2;...`) holds a
-/// choice: 1 (power saving) or 2 (high performance); 0 lets Windows decide.
+/// choice: any `GpuPreference` but 0 (0 lets Windows decide; 1 power saving,
+/// 2 high performance, other numbers with Windows 11's specific GPU), or a
+/// `SpecificAdapter`.
 pub(crate) fn names_a_preference(value: &str) -> bool {
     value.split(';').any(|item| {
         item.split_once('=').is_some_and(|(key, choice)| {
-            key.trim().eq_ignore_ascii_case("GpuPreference") && matches!(choice.trim(), "1" | "2")
+            let (key, choice) = (key.trim(), choice.trim());
+            (key.eq_ignore_ascii_case("GpuPreference") && !choice.is_empty() && choice != "0")
+                || (key.eq_ignore_ascii_case("SpecificAdapter") && !choice.is_empty())
         })
     })
 }
@@ -131,11 +179,32 @@ pub(crate) fn chosen_adapter() -> Option<IDXGIAdapter1> {
     }
 }
 
-/// The card the device is made on (`chosen`), else DXGI's first: its name
-/// and LUID.
+/// The card the device was made on, once it is (`made_on`).
+static MADE_ON: OnceLock<LUID> = OnceLock::new();
+
+/// Notes the card the device was made on (its `GetAdapterLuid`), and says
+/// so when that is not the picked one (the fallback of
+/// [`make_with_fallback`]).
+pub(crate) fn made_on(luid: LUID, fell_back: bool) {
+    let _ = MADE_ON.set(luid);
+    if fell_back && crate::slfg::backend_streamline() {
+        tracing::warn!("host adapter: Streamline was checked on the picked card, not the device's");
+    }
+}
+
+/// The card the device is made on: the one it was made on, else the picked
+/// one (`chosen`), else DXGI's first. Its name and LUID.
 pub(crate) fn device_card() -> Option<(String, LUID)> {
+    let made = MADE_ON.get().and_then(|&luid| {
+        // SAFETY: plain factory and adapter queries.
+        unsafe {
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(luid))
+                .ok()
+        }
+    });
     // SAFETY: plain factory and adapter queries.
-    let adapter = match chosen_adapter() {
+    let adapter = match made.or_else(chosen_adapter) {
         Some(adapter) => adapter,
         None => unsafe {
             CreateDXGIFactory1::<IDXGIFactory1>()
@@ -238,7 +307,7 @@ fn choose() -> Option<LUID> {
             vendor = format_args!("{:#06x}", card.vendor),
             dedicated_mb = card.dedicated >> 20,
             why = ?why,
-            "host adapter: the device is made on this card (LARP_ADAPTER picks another)"
+            "host adapter: the device is made on this card (set LARP_ADAPTER to override)"
         );
     }
     match pick {
@@ -399,5 +468,71 @@ mod tests {
         assert!(!names_a_preference("GpuPreference=0;"));
         assert!(!names_a_preference("SwapEffectUpgradeEnable=1;"));
         assert!(!names_a_preference(""));
+    }
+    /// Two dedicated cards: DXGI's first one drives the screens and is kept,
+    /// even when the high-performance order puts the other first.
+    #[test]
+    fn two_dedicated_cards_keep_the_default() {
+        let listed = vec![
+            card("RTX 3070", 0x10de, 8192),
+            card("RTX 3080 Ti", 0x10de, 12288),
+        ];
+        assert_eq!(
+            automatic(&listed, &[1, 0], false),
+            (Pick::Default, Why::FirstLooksDedicated)
+        );
+        // A 2 GiB carve-out of an integrated GPU beside an 8 GiB card: switched.
+        let carve_out = vec![
+            card("AMD Radeon(TM) Graphics", 0x1002, 2048),
+            card("RX 7700S", 0x1002, 8176),
+        ];
+        assert_eq!(
+            automatic(&carve_out, &[1, 0], false),
+            (Pick::Listed(1), Why::HighPerformance)
+        );
+    }
+
+    #[test]
+    fn windows_specific_gpu_and_any_nonzero_preference_count() {
+        assert!(names_a_preference(
+            "SpecificAdapter=4318&9860&0;GpuPreference=2147483648;"
+        ));
+        assert!(names_a_preference("SpecificAdapter=4318&9860&0;"));
+        assert!(names_a_preference("GpuPreference=3;"));
+        assert!(!names_a_preference("SpecificAdapter=;GpuPreference=0;"));
+    }
+
+    /// The picked card refuses the device (an older dedicated card without
+    /// what the layer needs): DXGI's first card, as before the pick.
+    #[test]
+    fn picked_card_that_fails_falls_back_to_the_default() {
+        let mut tried = Vec::new();
+        let made = make_with_fallback(Some("dGPU"), |card: Option<&&str>| {
+            tried.push(card.copied());
+            match card {
+                Some(_) => Err("no enhanced barriers"),
+                None => Ok("device on DXGI's first card"),
+            }
+        });
+        assert_eq!(made, Ok(("device on DXGI's first card", true)));
+        assert_eq!(tried, [Some("dGPU"), None]);
+    }
+
+    #[test]
+    fn fallback_only_after_a_failure_on_a_picked_card() {
+        let mut tried = Vec::new();
+        let made = make_with_fallback(Some("dGPU"), |card: Option<&&str>| {
+            tried.push(card.copied());
+            Ok::<_, &str>(card.copied())
+        });
+        assert_eq!(made, Ok((Some("dGPU"), false)));
+        let mut tried_default = Vec::new();
+        let failed = make_with_fallback(None::<&str>, |card: Option<&&str>| {
+            tried_default.push(card.copied());
+            Err::<(), _>("no device")
+        });
+        assert_eq!(failed, Err("no device"));
+        assert_eq!(tried, [Some("dGPU")]);
+        assert_eq!(tried_default, [None]);
     }
 }
