@@ -8,6 +8,7 @@
 use std::time::{Duration, Instant};
 
 use larp_game::settings::{Page, Target, When};
+use larp_gpu::overlay::perf::{self, PerfPosition, PerfStyle};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
@@ -201,6 +202,50 @@ pub(super) fn switch_style(s: &mut State) {
     set_value(s, "style", Some(if to { "classic" } else { "new" }));
 }
 
+pub(super) fn perf_style_fixed() -> bool {
+    std::env::var_os("LARP_PERF_STYLE").is_some_and(|v| !v.is_empty())
+}
+
+pub(super) fn perf_position_fixed() -> bool {
+    std::env::var_os("LARP_PERF_POSITION").is_some_and(|v| !v.is_empty())
+}
+
+pub(super) fn perf_style(s: &State) -> PerfStyle {
+    if perf_style_fixed() {
+        return std::env::var("LARP_PERF_STYLE")
+            .ok()
+            .and_then(|v| PerfStyle::parse(&v))
+            .unwrap_or_default();
+    }
+    value(s, "perf_style")
+        .as_deref()
+        .and_then(PerfStyle::parse)
+        .unwrap_or_default()
+}
+
+pub(super) fn set_perf_style(s: &mut State, to: PerfStyle) {
+    set_value(s, "perf_style", (to != PerfStyle::Classic).then_some(to.as_str()));
+    perf::set_style(to);
+}
+
+pub(super) fn perf_position(s: &State) -> PerfPosition {
+    if perf_position_fixed() {
+        return std::env::var("LARP_PERF_POSITION")
+            .ok()
+            .and_then(|v| PerfPosition::parse(&v))
+            .unwrap_or_default();
+    }
+    value(s, "perf_position")
+        .as_deref()
+        .and_then(PerfPosition::parse)
+        .unwrap_or_default()
+}
+
+pub(super) fn set_perf_position(s: &mut State, to: PerfPosition) {
+    set_value(s, "perf_position", (to != PerfPosition::TopLeft).then_some(to.as_str()));
+    perf::set_position(to);
+}
+
 /// The options of a settings page (`TAB_PICTURE` or `TAB_UNTESTED`), by index.
 fn on_page(s: &State, page: usize) -> Vec<usize> {
     let target = match page {
@@ -211,15 +256,19 @@ fn on_page(s: &State, page: usize) -> Vec<usize> {
     let mut list: Vec<usize> = (0..s.opts.len())
         .filter(|&i| s.opts[i].def.page == target)
         .collect();
-    // The first page ends with the menu's style: the way to the new look.
+    // The first page ends with the F9 performance panel options and the menu's style.
     if page == TAB_PICTURE {
+        list.push(PERF_STYLE_ROW);
+        list.push(PERF_POS_ROW);
         list.push(STYLE_ROW);
     }
     list
 }
 
-/// The menu's style as a row of the classic panel (not one of the options).
+/// Virtual rows on `TAB_PICTURE` of the classic panel (not `s.opts` indices).
 const STYLE_ROW: usize = usize::MAX;
+const PERF_STYLE_ROW: usize = usize::MAX - 1;
+const PERF_POS_ROW: usize = usize::MAX - 2;
 
 /// Where `pick` stands in an option's picks: the default first.
 pub(super) fn index(pick: Pick) -> usize {
@@ -441,6 +490,24 @@ fn act_on(s: &mut State, act: u32) {
         return;
     }
     if let Some(e) = s.menu.edit.filter(|_| o != STYLE_ROW) {
+        if o == PERF_STYLE_ROW || o == PERF_POS_ROW {
+            let n = if o == PERF_STYLE_ROW { PerfStyle::ALL.len() } else { PerfPosition::ALL.len() };
+            if act & (UP | LEFT) != 0 {
+                s.menu.edit = Some((e + n - 1) % n);
+            } else if act & (DOWN | RIGHT) != 0 {
+                s.menu.edit = Some((e + 1) % n);
+            } else if act & CONFIRM != 0 {
+                s.menu.edit = None;
+                if o == PERF_STYLE_ROW {
+                    set_perf_style(s, PerfStyle::ALL[e]);
+                } else {
+                    set_perf_position(s, PerfPosition::ALL[e]);
+                }
+            } else if act & BACK != 0 {
+                s.menu.edit = None;
+            }
+            return;
+        }
         let n = s.opts[o].def.choices.len() + 1;
         if act & (UP | LEFT) != 0 {
             s.menu.edit = Some((e + n - 1) % n);
@@ -462,6 +529,18 @@ fn act_on(s: &mut State, act: u32) {
         s.menu.page = (page + PAGE_COUNT - 1) % PAGE_COUNT;
     } else if act & (RIGHT | NEXT_PAGE) != 0 {
         s.menu.page = (page + 1) % PAGE_COUNT;
+    } else if act & CONFIRM != 0 && o == PERF_STYLE_ROW {
+        if perf_style_fixed() {
+            s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&"LARP_PERF_STYLE"]));
+        } else {
+            s.menu.edit = Some(PerfStyle::ALL.iter().position(|&v| v == perf_style(s)).unwrap_or(0));
+        }
+    } else if act & CONFIRM != 0 && o == PERF_POS_ROW {
+        if perf_position_fixed() {
+            s.menu.note = Some(larp_core::i18n::format("menu.note.fixed_by_env", &[&"LARP_PERF_POSITION"]));
+        } else {
+            s.menu.edit = Some(PerfPosition::ALL.iter().position(|&v| v == perf_position(s)).unwrap_or(0));
+        }
     } else if act & CONFIRM != 0 && o != STYLE_ROW {
         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
             Some(var) => {
@@ -1062,6 +1141,53 @@ fn show_classic(s: &State) {
             ));
             continue;
         }
+        if o == PERF_STYLE_ROW || o == PERF_POS_ROW {
+            let tone = if selected { Tone::Heading } else { Tone::Text };
+            let (label_key, cur_key, fixed, edit_key) = if o == PERF_STYLE_ROW {
+                (
+                    "look.perf_style.label",
+                    perf_style(s).i18n_key(),
+                    perf_style_fixed(),
+                    s.menu.edit.filter(|_| selected).map(|e| PerfStyle::ALL[e].i18n_key()),
+                )
+            } else {
+                (
+                    "look.perf_pos.label",
+                    perf_position(s).i18n_key(),
+                    perf_position_fixed(),
+                    s.menu.edit.filter(|_| selected).map(|e| PerfPosition::ALL[e].i18n_key()),
+                )
+            };
+            let (val_str, val_tone, when_key, when_tone) = match (fixed, edit_key) {
+                (true, _) => (
+                    larp_core::i18n::text(cur_key).to_owned(),
+                    Tone::Fixed,
+                    "menu.when.env",
+                    Tone::Fixed,
+                ),
+                (false, Some(k)) => (
+                    format!("< {} >", larp_core::i18n::text(k)),
+                    Tone::Value,
+                    "menu.when.now",
+                    Tone::Now,
+                ),
+                (false, None) => (
+                    larp_core::i18n::text(cur_key).to_owned(),
+                    Tone::Value,
+                    "menu.when.now",
+                    Tone::Now,
+                ),
+            };
+            rows.push(row(
+                if selected { Band::Selected } else { Band::Plain },
+                vec![
+                    span(LABEL_AT, larp_core::i18n::text(label_key), tone),
+                    span(VALUE_AT, val_str, val_tone),
+                    span(WHEN_AT, larp_core::i18n::text(when_key), when_tone),
+                ],
+            ));
+            continue;
+        }
         let opt = &s.opts[o];
         let label_tone = if selected { Tone::Heading } else { Tone::Text };
         let mut spans = vec![span(LABEL_AT, setting_label(opt.def), label_tone)];
@@ -1103,11 +1229,14 @@ fn show_classic(s: &State) {
         ));
     }
     rows.push(rule());
-    let style_row = list.get(at) == Some(&STYLE_ROW);
-    let selected = list.get(at).filter(|&&o| o != STYLE_ROW).map(|&o| &s.opts[o]);
+    let cur_row = list.get(at).copied();
+    let is_virtual = matches!(cur_row, Some(STYLE_ROW | PERF_STYLE_ROW | PERF_POS_ROW));
+    let selected = cur_row.filter(|_| !is_virtual).map(|o| &s.opts[o]);
     let mut about = match selected {
         Some(o) => wrap(setting_about(o.def), (COLUMNS - 2) as usize),
-        None if style_row => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        None if cur_row == Some(STYLE_ROW) => wrap(larp_core::i18n::text("look.menu_style.about"), (COLUMNS - 2) as usize),
+        None if cur_row == Some(PERF_STYLE_ROW) => wrap(larp_core::i18n::text("look.perf_style.about"), (COLUMNS - 2) as usize),
+        None if cur_row == Some(PERF_POS_ROW) => wrap(larp_core::i18n::text("look.perf_pos.about"), (COLUMNS - 2) as usize),
         None => Vec::new(),
     };
     about.resize(ABOUT_ROWS, String::new());
@@ -1136,6 +1265,21 @@ fn show_classic(s: &State) {
                 (file::when_localized(when), tone, running)
             }
         },
+        None if cur_row == Some(PERF_STYLE_ROW) && perf_style_fixed() => (
+            larp_core::i18n::format("menu.effect.env", &[&"LARP_PERF_STYLE", &larp_core::i18n::text(perf_style(s).i18n_key())]),
+            Tone::Fixed,
+            String::new(),
+        ),
+        None if cur_row == Some(PERF_POS_ROW) && perf_position_fixed() => (
+            larp_core::i18n::format("menu.effect.env", &[&"LARP_PERF_POSITION", &larp_core::i18n::text(perf_position(s).i18n_key())]),
+            Tone::Fixed,
+            String::new(),
+        ),
+        None if matches!(cur_row, Some(PERF_STYLE_ROW | PERF_POS_ROW)) => (
+            file::when_localized(When::Now),
+            Tone::Now,
+            String::new(),
+        ),
         None => (String::new(), Tone::Dim, String::new()),
     };
     let mut effect = wrap(&effect, (COLUMNS - 2) as usize);

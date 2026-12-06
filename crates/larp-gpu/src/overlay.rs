@@ -16,6 +16,7 @@
 
 mod font;
 pub mod perf;
+mod perf_darner;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -162,10 +163,39 @@ pub fn hide() {
     take_away(Place::Middle);
 }
 
-/// Shows `panel` in the top left corner from the next present on, in place
-/// of the one shown there.
+/// Shows `panel` in the configured corner/edge position from the next
+/// present on, in place of the one shown there.
 pub(crate) fn show_in_corner(panel: Panel) {
     put(Place::Corner, panel);
+}
+
+/// Shows in the configured corner/edge position, from the next present on,
+/// the picture `painter` paints for the output.
+pub(crate) fn show_in_corner_painted(painter: Painter) {
+    put_content(Place::Corner, Content::Painted(painter));
+}
+
+pub(crate) fn place_corner(
+    pos: perf::PerfPosition,
+    (w, h): (u32, u32),
+    (width, height): (u32, u32),
+    inset: u32,
+) -> Option<(u32, u32)> {
+    if w > width || h > height {
+        return None;
+    }
+    let ix = inset.min((width - w) / 2);
+    let iy = inset.min((height - h) / 2);
+    let x = match pos {
+        perf::PerfPosition::TopLeft | perf::PerfPosition::BottomLeft => ix,
+        perf::PerfPosition::TopCenter | perf::PerfPosition::BottomCenter => (width - w) / 2,
+        perf::PerfPosition::TopRight | perf::PerfPosition::BottomRight => width - w - ix,
+    };
+    let y = match pos {
+        perf::PerfPosition::TopLeft | perf::PerfPosition::TopCenter | perf::PerfPosition::TopRight => iy,
+        perf::PerfPosition::BottomLeft | perf::PerfPosition::BottomCenter | perf::PerfPosition::BottomRight => height - h - iy,
+    };
+    Some((x, y))
 }
 
 /// Shows no panel in the corner from the next present on.
@@ -574,7 +604,13 @@ fn picture(
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
             let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
-            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+            let inset = if place == Place::Corner {
+                let pct = ((output.1 * 117) / 1080).clamp(95, 275);
+                (10 * pct + 50) / 100
+            } else {
+                0
+            };
+            Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), inset))
         }
     }
 }
@@ -973,9 +1009,9 @@ mod copy {
                 };
                 d.buffer = Some((resource, footprint));
                 d.number = number;
-                d.inset = 0;
+                d.inset = inset;
                 d.blend = true;
-                return blended(host, list, back, format, width, height, d);
+                return blended(host, list, back, format, width, height, place, d);
             }
             d.blend = false;
             let pitch = (picture.width as u64 * texel.bytes() as u64)
@@ -999,18 +1035,18 @@ mod copy {
             d.inset = inset;
         }
         if d.blend {
-            return blended(host, list, back, format, width, height, d);
+            return blended(host, list, back, format, width, height, place, d);
         }
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
         let inset = d.inset;
-        if f.Width + inset > width || f.Height + inset > height {
+        if f.Width > width || f.Height > height {
             return None;
         }
         let (x, y) = match place {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
-            Place::Corner => (inset, inset),
-            Place::Top => ((width - f.Width) / 2, inset),
+            Place::Corner => super::place_corner(super::perf::position(), (f.Width, f.Height), (width, height), inset)?,
+            Place::Top => ((width - f.Width) / 2, inset.min(height - f.Height)),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1031,7 +1067,8 @@ mod copy {
         Some(buffer.clone())
     }
 
-    /// The painted picture in `d`, blended over the middle of the output.
+    /// The painted picture in `d`, blended over its slot on the output.
+    #[allow(clippy::too_many_arguments)]
     fn blended(
         host: &crate::host::Host,
         list: &ID3D12GraphicsCommandList,
@@ -1039,6 +1076,7 @@ mod copy {
         format: DXGI_FORMAT,
         width: u32,
         height: u32,
+        place: Place,
         d: &Drawn,
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
@@ -1046,7 +1084,11 @@ mod copy {
         if f.Width > width || f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
+        let at = match place {
+            Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
+            Place::Corner => super::place_corner(super::perf::position(), (f.Width, f.Height), (width, height), d.inset)?,
+            Place::Top => ((width - f.Width) / 2, d.inset.min(height - f.Height)),
+        };
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
     }
