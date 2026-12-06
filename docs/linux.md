@@ -103,7 +103,9 @@ Once configured, you can start the game simply with:
 ### AMD
 
 - Defaults `AMD_VULKAN_ICD=RADV`.
-- If you supply `amd_fidelityfx_loader_dx12.dll` and point `LARP_FSR_PATH` at its folder (as a `Z:\...` Windows path), `linux/run.sh` enables FSR upscaling automatically.
+- `linux/setup.sh` fetches AMD's signed FidelityFX DLLs (SDK v2.4.0: loader, FSR 4 upscaler, frame generation; SHA-256 checked) into `~/.local/share/larp/fsr/` (`--skip-fsr` to skip). `linux/run.sh` then sets `LARP_FSR_PATH` to that folder and enables FSR upscaling (`balanced`). A `LARP_FSR_PATH` of your own (a `Z:\...` Windows path) takes precedence.
+- FSR 4 itself (not 3.1) and its ML frame generation need a Proton that reads `PROTON_FSR4_UPGRADE` and ships an `amdxc64.dll` exporting `UpdateFfxApiProviderEx` (GE-Proton 11, proton-cachyos). On AMD, when `PROTONPATH` is unset, the scripts pick the newest such Proton before Proton Experimental (which runs FSR 3.1 only) and `linux/run.sh` sets `PROTON_FSR4_UPGRADE=1`. The log's `runs=` on the `FSR: the title's upscaler context made` line says which version runs. Keep that Proton recent: GE-Proton 11-3 (July 2026) crashed RADV 26.2 in `vkCreateComputePipelines` right after host ray tracing started; GE-Proton 11-16 runs. `linux/tests/proton-selection.sh` tests this choice on fake Proton trees (no Steam or GPU needed); `larp-check` runs it. Frame generation: `LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR=fsr`.
+- `LARP_AMD_GLASS_PREPASS=1` by default: the breakable-glass prepass is left out only for AMD's Windows compiler (`amdxc64`), which RADV is not.
 
 ---
 

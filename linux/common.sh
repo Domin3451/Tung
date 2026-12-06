@@ -98,7 +98,40 @@ larp_load_config() {
   export LARP_LINUX_DATA
   export LARP_LINUX_CACHE
   export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
+  export LARP_LINUX_FSR_DIR="${LARP_LINUX_FSR_DIR:-$LARP_LINUX_DATA/fsr}"
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
+}
+
+# Whether the Proton at $1 can run FSR 4 in place of FSR 3.1.
+larp_proton_has_fsr4() {
+  [[ -f "$1/proton" ]] &&
+    grep -q 'PROTON_FSR4_UPGRADE' "$1/proton" 2>/dev/null &&
+    grep -aq 'UpdateFfxApiProviderEx' "$1/files/lib/wine/x86_64-windows/amdxc64.dll" 2>/dev/null
+}
+
+# The newest Proton under the given Steam roots' compatibilitytools.d, or the
+# system-wide one ($LARP_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
+# that can run FSR 4; nothing when there is none. Newest by the folder's name
+# (GE-Proton11-16 before GE-Proton11-3), whichever root it is under.
+larp_find_fsr4_proton() {
+  local root cand
+  local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
+  while IFS=$'\t' read -r _ cand; do
+    if larp_proton_has_fsr4 "$cand"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done < <(
+    {
+      for root in "$@"; do
+        [[ -d "$root/compatibilitytools.d" ]] && compgen -G "$root/compatibilitytools.d/*" 2>/dev/null
+      done
+      [[ -d "$system" ]] && compgen -G "$system/*" 2>/dev/null
+    } | while IFS= read -r cand; do
+      printf '%s\t%s\n' "${cand##*/}" "$cand"
+    done | sort -t$'\t' -k1,1Vr
+  )
+  return 1
 }
 
 larp_find_proton() {
@@ -117,6 +150,19 @@ larp_find_proton() {
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam"
   )
   local root cand
+
+  # AMD: first a Proton that can turn FSR 3.1 into FSR 4 (PROTON_FSR4_UPGRADE)
+  # and offer FSR's ML frame generation (an amdxc64.dll exporting
+  # UpdateFfxApiProviderEx): GE-Proton 11, proton-cachyos. Proton
+  # Experimental runs FSR 3.1 only.
+  if [[ "$(larp_detect_gpu)" == "amd" ]]; then
+    cand="$(larp_find_fsr4_proton "${steam_roots[@]}" || true)"
+    if [[ -n "$cand" ]]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  fi
+
   for root in "${steam_roots[@]}"; do
     [[ -d "$root" ]] || continue
     cand="$root/steamapps/common/Proton - Experimental"
