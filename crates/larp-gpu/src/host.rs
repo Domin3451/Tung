@@ -1776,6 +1776,133 @@ pub(crate) fn host() -> Option<&'static Host> {
     .as_ref()
 }
 
+/// Whether `desc` is a software adapter (Microsoft's Basic Render Driver or
+/// WARP), which is no hardware device.
+fn software_adapter(desc: &DXGI_ADAPTER_DESC1) -> bool {
+    desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c)
+}
+
+/// Whether `name` at `index` is the adapter `requested` names: a DXGI index
+/// or a part of its name (case-insensitive).
+fn adapter_matches(requested: &str, index: u32, name: &str) -> bool {
+    if let Ok(wanted) = requested.parse::<u32>() {
+        wanted == index
+    } else {
+        !requested.is_empty() && name.to_lowercase().contains(&requested.to_lowercase())
+    }
+}
+
+/// The highest shader model the device runs, up to `upto`. A runtime that
+/// does not know the value asked for refuses it (`E_INVALIDARG`), so lower
+/// ones are asked in turn, down to 6.6.
+fn highest_shader_model(device: &ID3D12Device, upto: D3D_SHADER_MODEL) -> windows::core::Result<D3D_SHADER_MODEL> {
+    let mut ask = upto;
+    loop {
+        let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: ask };
+        // SAFETY: a feature structure of the requested type and size.
+        let got = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
+        };
+        match got {
+            Ok(()) => return Ok(sm.HighestShaderModel),
+            Err(e) if ask.0 <= D3D_SHADER_MODEL_6_6.0 => return Err(e),
+            Err(_) => ask = D3D_SHADER_MODEL(ask.0 - 1),
+        }
+    }
+}
+
+/// The adapter the host device is made on: `LARP_D3D12_ADAPTER` (a DXGI
+/// index or a part of its name; `default`: DXGI's default, which follows
+/// Windows' graphics preference for the program) when set and it names
+/// one, else the highest-performance adapter that runs SM 6.6, else DXGI's
+/// default. A value that names no adapter is said and passed over: a typo
+/// must not leave the run without a device. (Port of RedHex's
+/// `create_preferred_device`, kept local as `larp-gpu` does not enable
+/// `larp-shader`'s `host` feature.)
+fn create_preferred_device() -> windows::core::Result<ID3D12Device> {
+    let requested = std::env::var("LARP_D3D12_ADAPTER").unwrap_or_default();
+    let requested = requested.trim();
+    // SAFETY: plain adapter queries and device creation.
+    unsafe {
+        let create = |adapter: Option<&IDXGIAdapter1>| -> windows::core::Result<ID3D12Device> {
+            let mut device = None;
+            match adapter {
+                Some(adapter) => D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+                None => D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?,
+            }
+            device.ok_or_else(windows::core::Error::empty)
+        };
+        let default = requested.eq_ignore_ascii_case("default");
+        if !requested.is_empty() && !default {
+            if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+                for index in 0..64 {
+                    let Ok(adapter) = factory.EnumAdapters1(index) else {
+                        break;
+                    };
+                    let Ok(desc) = adapter.GetDesc1() else {
+                        continue;
+                    };
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    let name = name.trim_end_matches('\0');
+                    if !software_adapter(&desc) && adapter_matches(requested, index, name) {
+                        match create(Some(&adapter)) {
+                            Ok(device) => {
+                                tracing::info!(adapter = name, index, "host device: adapter chosen (LARP_D3D12_ADAPTER)");
+                                return Ok(device);
+                            }
+                            Err(e) => tracing::warn!(
+                                adapter = name,
+                                index,
+                                error = %e,
+                                "host device: LARP_D3D12_ADAPTER's adapter made no device"
+                            ),
+                        }
+                        break;
+                    }
+                }
+            }
+            tracing::warn!(
+                requested,
+                "host device: no device on the adapter LARP_D3D12_ADAPTER names, chosen as without it"
+            );
+        }
+        if !default
+            && let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            for index in 0.. {
+                let Ok(adapter) =
+                    factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
+                else {
+                    break;
+                };
+                let Ok(desc) = adapter.GetDesc1() else {
+                    continue;
+                };
+                if software_adapter(&desc) {
+                    continue;
+                }
+                if let Ok(device) = create(Some(&adapter))
+                    && highest_shader_model(&device, D3D_SHADER_MODEL_6_6).is_ok_and(|sm| sm.0 >= D3D_SHADER_MODEL_6_6.0)
+                {
+                    let name = String::from_utf16_lossy(&desc.Description);
+                    tracing::info!(
+                        adapter = name.trim_end_matches('\0'),
+                        index,
+                        "host device: adapter chosen (high performance, SM 6.6)"
+                    );
+                    return Ok(device);
+                }
+            }
+        }
+        let device = create(None)?;
+        let name = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|adapter| adapter.GetDesc1())
+            .map(|desc| String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_owned());
+        tracing::info!(adapter = name.as_deref().unwrap_or("unknown"), "host device: adapter chosen (default)");
+        Ok(device)
+    }
+}
+
 fn create() -> windows::core::Result<Host> {
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
@@ -1832,9 +1959,9 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
-        let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
-        let device = device.ok_or_else(windows::core::Error::empty)?;
+        // An explicit adapter (`LARP_D3D12_ADAPTER`) first, else the highest-
+        // performance one that runs SM 6.6, else DXGI's default.
+        let device = create_preferred_device()?;
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
