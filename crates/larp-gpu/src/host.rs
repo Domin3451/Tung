@@ -13532,6 +13532,14 @@ impl Host {
                 tracing::warn!(error = %e, "window: DXGI still handles Alt+Enter (its full-screen state shows nothing)");
             }
             SHOWN_IN.store(hwnd.0 as usize, Ordering::Release);
+            // Ask the window thread to apply the display keep-awake for this HWND
+            // (SetThreadExecutionState is per-thread; see `display_awake`).
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(hwnd),
+                crate::display_awake::WM_APP_DISPLAY_AWAKE,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
             // Apply startup display mode (`LARP_DISPLAY_MODE=borderless|fullscreen|windowed`)
             // asynchronously via PostMessageW to the window thread so we never deadlock the
             // Win32 message loop from the render thread (Issue #31 & Wine PR #23).
@@ -14390,6 +14398,17 @@ pub fn set_borderless(on: bool) -> bool {
 }
 
 pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+    // Display keep-awake is owned by the window thread and scoped to the
+    // presentation HWND (closes gamingwithhomie/larp#898 without process-wide polling).
+    crate::display_awake::on_window_message(
+        hwnd,
+        message,
+        wparam,
+        SHOWN_IN.load(Ordering::Acquire),
+    );
+    if message == crate::display_awake::WM_APP_DISPLAY_AWAKE {
+        return true;
+    }
     if message == WM_APP_BORDERLESS {
         if WINDOWED.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
             switch_borderless(HWND(hwnd));
