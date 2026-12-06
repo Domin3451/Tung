@@ -82,6 +82,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
     D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -93,6 +94,7 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain3;
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, WaitForSingleObject};
 use windows::core::Interface;
 
 use crate::dlss::{Map, Params, succeeded};
@@ -908,6 +910,8 @@ struct Presenting {
     fence: ID3D12Fence,
     /// The value last signalled behind a list of ours.
     sent: u64,
+    /// Auto-reset Win32 event signalled when `fence` reaches `sent`.
+    event: HANDLE,
     lists: Vec<OwnList>,
     pictures: Option<Arc<Pictures>>,
     feature: Option<Arc<Feature>>,
@@ -951,15 +955,52 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
 
+/// Auto-reset Win32 event handle stored as `usize`, signalled when a new present arrives
+/// so [`pacer`] wakes immediately from fence-event waits too.
+fn pacer_wake_event() -> Option<HANDLE> {
+    static WAKE: OnceLock<Option<usize>> = OnceLock::new();
+    (*WAKE.get_or_init(|| {
+        // SAFETY: plain auto-reset event creation.
+        unsafe { CreateEventW(None, false, false, None) }
+            .ok()
+            .map(|h| h.0 as usize)
+    }))
+    .map(|raw| HANDLE(raw as *mut c_void))
+}
+
+fn wake_pacer() {
+    if let Some(wake) = pacer_wake_event() {
+        // SAFETY: live Win32 event handle created by `pacer_wake_event`.
+        unsafe {
+            let _ = SetEvent(wake);
+        }
+    }
+    WAITING.notify_one();
+}
+
+impl Drop for Presenting {
+    fn drop(&mut self) {
+        if !self.event.is_invalid() {
+            // SAFETY: `self.event` is owned by `Presenting` and unused after drop.
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+}
+
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
         // SAFETY: plain object creation.
         let fence = unsafe { host.device.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+        // SAFETY: plain auto-reset event creation.
+        let event = unsafe { CreateEventW(None, false, false, None) }.ok()?;
         Some(Presenting {
             swap_chain: swap_chain.clone(),
             window,
             fence,
             sent: 0,
+            event,
             lists: Vec::new(),
             pictures: None,
             feature: None,
@@ -1130,6 +1171,16 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
+        // SAFETY: our fence.
+        if unsafe { self.fence.GetCompletedValue() } >= self.sent {
+            return;
+        }
+        // SAFETY: our fence and event; wait at most 2 seconds.
+        if !self.event.is_invalid() && unsafe { self.fence.SetEventOnCompletion(self.sent, self.event) }.is_ok() {
+            // SAFETY: live event handle with finite timeout.
+            unsafe { WaitForSingleObject(self.event, 2000) };
+            return;
+        }
         let until = Instant::now() + Duration::from_secs(2);
         // SAFETY: our fence.
         while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
@@ -1795,7 +1846,7 @@ pub(crate) fn present(
     }
     p.waiting.push_back((now + step * each, Shown::Kept));
     drop(presenting);
-    WAITING.notify_one();
+    wake_pacer();
     true
 }
 
@@ -1820,18 +1871,33 @@ fn pace_from_made() -> bool {
     *ON.get_or_init(|| std::env::var("LARP_FG_PACE_MADE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whole-millisecond timeout for the event-driven pacer wait, capped at 250 ms.
+/// Returns `None` for sub-millisecond remainders (< 1 ms) so we never force a
+/// >= 1 ms blocking kernel wait that overshoots the quarter-frame deadline.
+fn pacer_wait_ms(remaining: Duration) -> Option<u32> {
+    let ms = remaining.as_millis();
+    if ms == 0 {
+        None
+    } else {
+        Some(ms.min(250) as u32)
+    }
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
     let Some(host) = crate::host::host() else { return };
+    // SAFETY: per-thread auto-reset event for fence completion waits.
+    let fence_event = unsafe { CreateEventW(None, false, false, None) }.ok();
+    let wake_event = pacer_wake_event();
     let mut presenting = held(&PRESENTING);
     loop {
         // The first generated picture not yet made: once the card has made
         // it, the pictures that wait move by the time that took, so that
-        // each follows the one before by a whole step. Looked at every half
-        // millisecond; at most a quarter of the title's frame time is
-        // waited for or added, so the title's own picture stays ahead of
-        // its next present.
+        // each follows the one before by a whole step. Waits via GPU fence
+        // completion event (falling back to 500 us wait only if unavailable);
+        // at most a quarter of the title's frame time is waited for or added,
+        // so the title's own picture stays ahead of its next present.
         if let Some(p) = presenting.as_mut()
             && let Some((value, since)) = p.anchor
         {
@@ -1845,9 +1911,48 @@ fn pacer() {
                 for (at, _) in p.waiting.iter_mut() {
                     *at += shift;
                 }
+            } else if let (Some(fe), Some(we)) = (fence_event, wake_event) {
+                let remaining = most - took;
+                let fence = p.fence.clone();
+                if let Some(wait_ms) = pacer_wait_ms(remaining) {
+                    // SAFETY: live fence and event handles; reset any stale signal and drop lock before blocking.
+                    let armed = unsafe {
+                        let _ = ResetEvent(fe);
+                        fence.SetEventOnCompletion(value, fe)
+                    }
+                    .is_ok();
+                    if armed {
+                        drop(presenting);
+                        let handles = [fe, we];
+                        // SAFETY: valid event handles with finite wait.
+                        unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
+                        presenting = held(&PRESENTING);
+                        continue;
+                    }
+                    presenting = WAITING
+                        .wait_timeout(presenting, remaining.min(Duration::from_micros(500)))
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
+                }
+                // Sub-millisecond remainder (< 1 ms): avoid forcing a >= 1 ms blocking wait
+                // past `most`; poll with a zero-timeout wake check + bounded cooperative yield.
+                let deadline = since + most;
+                drop(presenting);
+                while Instant::now() < deadline {
+                    // SAFETY: our fence and live wake event handle; 0 ms timeout never blocks.
+                    if unsafe { fence.GetCompletedValue() } >= value
+                        || unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0
+                    {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                presenting = held(&PRESENTING);
+                continue;
             } else {
                 presenting = WAITING
-                    .wait_timeout(presenting, Duration::from_micros(500))
+                    .wait_timeout(presenting, (most - took).min(Duration::from_micros(500)))
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
                 continue;
@@ -2069,5 +2174,20 @@ impl ForStreamline {
             motion_vectors_jittered: abi::boolean(self.vectors_jittered),
             min_relative_linear_depth_object_separation: 40.0,
         }
+    }
+}
+
+#[cfg(test)]
+mod pacer_wait_tests {
+    use super::*;
+
+    #[test]
+    fn sub_ms_remainder_does_not_round_up_to_one_ms() {
+        assert_eq!(pacer_wait_ms(Duration::ZERO), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(1)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_micros(999)), None);
+        assert_eq!(pacer_wait_ms(Duration::from_millis(1)), Some(1));
+        assert_eq!(pacer_wait_ms(Duration::from_micros(15_900)), Some(15));
+        assert_eq!(pacer_wait_ms(Duration::from_millis(500)), Some(250));
     }
 }
