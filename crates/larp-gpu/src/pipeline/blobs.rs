@@ -40,11 +40,11 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -93,11 +93,43 @@ enum Scope<'a> {
 
 type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
 
+fn scan_on_disk(dir: &Path) -> HashSet<String> {
+    let mut found = HashSet::new();
+    let Ok(buckets) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for bucket in buckets.flatten() {
+        let bname = bucket.file_name();
+        let Some(bstr) = bname.to_str() else { continue };
+        if bstr.len() > 2 {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(bucket.path()) else { continue };
+        for file in files.flatten() {
+            if !file.metadata().is_ok_and(|m| m.is_file() && m.len() > HEADER as u64) {
+                continue;
+            }
+            if let Some(fstr) = file.file_name().to_str()
+                && !fstr.ends_with(".tmp")
+            {
+                let mut key = String::with_capacity(bstr.len() + fstr.len());
+                key.push_str(bstr);
+                key.push_str(fstr);
+                found.insert(key);
+            }
+        }
+    }
+    found
+}
+
 struct Store {
     entries: Option<PathBuf>,
     /// Entries awaiting the writer, or retained for this process when the
     /// native device's identity could not be established.
     pending: Arc<Pending>,
+    /// In-memory index of blob files already present on disk, populated once
+    /// at store open and updated when writer shards commit new files.
+    known_on_disk: Arc<RwLock<HashSet<String>>>,
 }
 
 impl Store {
@@ -113,16 +145,19 @@ impl Store {
             Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
             Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
         };
-        Self { entries, pending: Arc::default() }
+        let known = entries.as_deref().map(scan_on_disk).unwrap_or_default();
+        Self {
+            entries,
+            pending: Arc::default(),
+            known_on_disk: Arc::new(RwLock::new(known)),
+        }
     }
 
     fn on_disk(&self, name: &str) -> bool {
         if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
             return true;
         }
-        self.entries.as_ref().is_some_and(|dir| {
-            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
-        })
+        self.known_on_disk.read().unwrap_or_else(|e| e.into_inner()).contains(name)
     }
 }
 
@@ -622,11 +657,20 @@ fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
     Ok(Arc::from(bytes))
 }
 
+const WRITER_SHARDS: usize = 4;
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
+    Entry {
+        dir: PathBuf,
+        pending: Arc<Pending>,
+        known_on_disk: Arc<RwLock<HashSet<String>>>,
+        name: String,
+        blob: Arc<[u8]>,
+        replace: bool,
+    },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
@@ -636,14 +680,19 @@ fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
     let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
     pending.insert(name.to_owned(), blob.clone());
     let Some(dir) = &store.entries else { return };
+    let shard = name.as_bytes().first().copied().unwrap_or(0) as usize;
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry {
-        dir: dir.clone(),
-        pending: store.pending.clone(),
-        name: name.to_owned(),
-        blob,
-        replace,
-    }) {
+    if !send(
+        shard,
+        Job::Entry {
+            dir: dir.clone(),
+            pending: store.pending.clone(),
+            known_on_disk: store.known_on_disk.clone(),
+            name: name.to_owned(),
+            blob,
+            replace,
+        },
+    ) {
         pending.remove(name);
         COUNTS.queue.fetch_sub(1, Relaxed);
     }
@@ -658,60 +707,91 @@ fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
 
-/// Sends `job` to the writer, started on first use; whether it went.
-fn send(job: Job) -> bool {
-    static WRITER: OnceLock<Option<Mutex<Sender<Job>>>> = OnceLock::new();
-    let writer = WRITER.get_or_init(|| {
-        let (sender, jobs) = channel::<Job>();
-        let spawned = std::thread::Builder::new().name("larp-pipeline-blobs".into()).spawn(move || {
-            // Below the title's threads and ours that it waits for.
-            // SAFETY: a plain call on our own thread.
-            unsafe {
-                use windows::Win32::System::Threading::*;
-                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            for job in jobs {
-                match job {
-                    Job::Entry { dir, pending, name, blob, replace } => {
-                        write(&dir, &name, &blob, replace);
-                        forget(&pending, &name, &blob);
+/// Sends `job` to a writer shard, started on first use; whether it went.
+fn send(shard: usize, job: Job) -> bool {
+    static WRITERS: OnceLock<Option<Vec<Mutex<Sender<Job>>>>> = OnceLock::new();
+    let writers = WRITERS.get_or_init(|| {
+        let mut shards = Vec::with_capacity(WRITER_SHARDS);
+        for idx in 0..WRITER_SHARDS {
+            let (sender, jobs) = channel::<Job>();
+            let spawned = std::thread::Builder::new()
+                .name(format!("larp-pipeline-blobs-{idx}"))
+                .spawn(move || {
+                    // Below the title's threads and ours that it waits for.
+                    // SAFETY: a plain call on our own thread.
+                    unsafe {
+                        use windows::Win32::System::Threading::*;
+                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
-                    Job::Created => {
-                        save_created();
-                        say("a save of the list");
+                    for job in jobs {
+                        match job {
+                            Job::Entry {
+                                dir,
+                                pending,
+                                known_on_disk,
+                                name,
+                                blob,
+                                replace,
+                            } => {
+                                if write(&dir, &name, &blob, replace) {
+                                    known_on_disk
+                                        .write()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(name.clone());
+                                }
+                                forget(&pending, &name, &blob);
+                            }
+                            Job::Created => {
+                                save_created();
+                                say("a save of the list");
+                            }
+                        }
                     }
+                });
+            match spawned {
+                Ok(_) => shards.push(Mutex::new(sender)),
+                Err(e) => {
+                    if shards.is_empty() {
+                        tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
+                        return None;
+                    }
+                    break;
                 }
             }
-        });
-        match spawned {
-            Ok(_) => Some(Mutex::new(sender)),
-            Err(e) => {
-                tracing::warn!(error = %e, "pipeline blobs: no thread to write them, pipelines are not kept");
-                None
-            }
         }
+        Some(shards)
     });
-    writer
-        .as_ref()
-        .is_some_and(|sender| sender.lock().unwrap_or_else(|e| e.into_inner()).send(job).is_ok())
+    writers.as_deref().is_some_and(|shards| {
+        shards[shard % shards.len()]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .send(job)
+            .is_ok()
+    })
 }
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
-fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) -> bool {
     let _zone = larp_tracy::zone!("pipeline blob: write");
     let path = path_of(dir, name);
     if !replace && path.is_file() {
-        return;
+        return true;
     }
     let began = Instant::now();
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let written = path
-        .parent()
-        .map_or(Ok(()), std::fs::create_dir_all)
-        .and_then(|()| {
+    let create_tmp = || match std::fs::File::create(&tmp) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::File::create(&tmp)
+        }
+        other => other,
+    };
+    let written = create_tmp()
+        .and_then(|mut file| {
             use std::io::Write;
-            let mut file = std::fs::File::create(&tmp)?;
             file.write_all(&header(blob))?;
             file.write_all(blob)
         })
@@ -721,12 +801,14 @@ fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
         Ok(()) => {
             COUNTS.written.fetch_add(1, Relaxed);
             COUNTS.written_bytes.fetch_add((HEADER + blob.len()) as u64, Relaxed);
+            true
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             if COUNTS.write_failed.fetch_add(1, Relaxed) == 0 {
                 tracing::warn!(error = %e, path = %path.display(), "pipeline blobs: an entry was not written");
             }
+            false
         }
     }
 }
@@ -748,7 +830,7 @@ pub(crate) fn save_soon() {
     }
     LAST.store(now, Relaxed);
     WRITTEN.store(written, Relaxed);
-    send(Job::Created);
+    send(0, Job::Created);
 }
 
 /// At the end (`end_title`): waits up to 2 s for the

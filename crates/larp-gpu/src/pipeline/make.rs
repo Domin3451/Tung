@@ -29,7 +29,7 @@
 //! made makes it itself, and a dispatch dropped meanwhile loses what later
 //! passes and frames read ([`Pending::lasting`]).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -883,6 +883,9 @@ fn listed() {
         let mut stored = super::created::ListedShaders::new(&bytes);
         let with_variant = super::created::quads();
         let [mut queued, mut variants, mut without_shader] = [0u64; 3];
+        let mut seen_shaders: HashSet<usize> = HashSet::new();
+        let mut unique_shaders: Vec<Arc<Shader>> = Vec::new();
+        let mut pendings: Vec<(Arc<Pending>, bool)> = Vec::with_capacity(list.len());
         for listed in &list {
             let shaders: Option<Vec<Arc<Shader>>> = listed
                 .shaders
@@ -893,10 +896,25 @@ fn listed() {
                 without_shader += 1;
                 continue;
             };
+            for shader in &shaders {
+                if seen_shaders.insert(Arc::as_ptr(shader) as usize) {
+                    unique_shaders.push(Arc::clone(shader));
+                }
+            }
             let p = shared(Pending::new(shaders, listed.graphics()));
+            let want_quad = p.graphics.is_some() && with_variant.contains(p.key());
+            pendings.push((p, want_quad));
+        }
+        let pretranslate_count = unique_shaders.len();
+        if !unique_shaders.is_empty() && workers() {
+            let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+            queue.pretranslate.extend(unique_shaders);
+            AVAILABLE.notify_all();
+        }
+        for (p, want_quad) in pendings {
             queue(&p);
             queued += 1;
-            if p.graphics.is_some() && with_variant.contains(p.key()) {
+            if want_quad {
                 queue(&shared(Pending::quad_of(&p)));
                 variants += 1;
             }
@@ -904,6 +922,7 @@ fn listed() {
         tracing::info!(
             listed = list.len(),
             queued,
+            pretranslate_shaders = pretranslate_count,
             quad_mask_variants = variants,
             without_a_stored_shader = without_shader,
             ms = began.elapsed().as_millis() as u64,
@@ -1150,9 +1169,15 @@ const QUEUED: u8 = 1;
 const REQUESTED: u8 = 2;
 const MAKING: u8 = 3;
 
+enum Work {
+    Pipeline(Arc<Pending>),
+    Shader(Arc<Shader>),
+}
+
 struct Queue {
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    pretranslate: VecDeque<Arc<Shader>>,
 }
 
 impl Queue {
@@ -1160,6 +1185,7 @@ impl Queue {
         Self {
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            pretranslate: VecDeque::new(),
         }
     }
 
@@ -1179,16 +1205,22 @@ impl Queue {
         Some(prev == NOT_QUEUED)
     }
 
-    fn pop(&mut self) -> Option<Arc<Pending>> {
+    fn pop_work(&mut self) -> Option<Work> {
         // A requested entry can have been claimed by a title thread ([`claim`]).
-        let requested = std::iter::from_fn(|| self.requested.pop_front())
-            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
+        if let Some(p) = std::iter::from_fn(|| self.requested.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED)
+        {
+            p.queue_state.store(MAKING, Ordering::Relaxed);
+            return Some(Work::Pipeline(p));
+        }
+        if let Some(shader) = self.pretranslate.pop_front() {
+            return Some(Work::Shader(shader));
+        }
         // A queued entry can have been asked for since, and claimed.
-        let p = requested.or_else(|| {
-            std::iter::from_fn(|| self.queued.pop_front()).find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
-        })?;
+        let p = std::iter::from_fn(|| self.queued.pop_front())
+            .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)?;
         p.queue_state.store(MAKING, Ordering::Relaxed);
-        Some(p)
+        Some(Work::Pipeline(p))
     }
 }
 
@@ -1218,11 +1250,11 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next() -> Arc<Pending> {
+fn next_work() -> Work {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
-        if let Some(p) = queue.pop() {
-            return p;
+        if let Some(work) = queue.pop_work() {
+            return work;
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -1286,23 +1318,48 @@ fn workers() -> bool {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(|| {
-                    // Below the title's own threads (loading, recording).
+                    use windows::Win32::System::Threading::*;
+                    let mut elevated = false;
+                    // Below the title's own threads (loading, recording) during gameplay,
+                    // elevated to normal while held at the startup menu so hybrid CPUs
+                    // schedule workers onto P-cores as well as E-cores.
                     // SAFETY: a plain call on our own thread.
                     unsafe {
-                        use windows::Win32::System::Threading::*;
                         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                     }
                     loop {
                         let asked = Instant::now();
-                        let p = next();
-                        let began = Instant::now();
-                        BUSY.fetch_add(1, Ordering::Relaxed);
-                        p.make();
-                        BUSY.fetch_sub(1, Ordering::Relaxed);
-                        let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
-                        WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
-                        WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
-                        finished();
+                        let work = next_work();
+                        let want_elevated = HOLD.load(Ordering::Relaxed);
+                        if want_elevated != elevated {
+                            // SAFETY: a plain call on our own thread.
+                            unsafe {
+                                let _ = SetThreadPriority(
+                                    GetCurrentThread(),
+                                    if want_elevated {
+                                        THREAD_PRIORITY_NORMAL
+                                    } else {
+                                        THREAD_PRIORITY_BELOW_NORMAL
+                                    },
+                                );
+                            }
+                            elevated = want_elevated;
+                        }
+                        match work {
+                            Work::Shader(shader) => {
+                                let _ = shader.translated();
+                            }
+                            Work::Pipeline(p) => {
+                                let began = Instant::now();
+                                BUSY.fetch_add(1, Ordering::Relaxed);
+                                p.make();
+                                BUSY.fetch_sub(1, Ordering::Relaxed);
+                                let ns = |d: Duration| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX);
+                                WORKER_NS[0].fetch_add(ns(began - asked), Ordering::Relaxed);
+                                WORKER_NS[1].fetch_add(ns(began.elapsed()), Ordering::Relaxed);
+                                finished();
+                            }
+                        }
                     }
                 });
             if let Err(e) = spawned {
